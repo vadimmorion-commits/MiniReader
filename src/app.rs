@@ -307,20 +307,21 @@ impl App {
             }
             Event::DpiChanged(dpi, rect) => {
                 let new_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-                if let Some(r) = rect {
-                    platform::apply_dpi_rect(r);
-                }
+                // Предложенный системой прямоугольник не применяем: при создании
+                // окна Windows присылает WM_DPICHANGED с раздутым rect, и окно
+                // вылезает за экран. Физический размер окна остаётся как есть.
+                let _ = rect;
                 if (new_scale - self.scale).abs() > 0.001 {
                     self.scale = new_scale;
-                    // Пересчитываем логический размер из физических габаритов окна.
-                    let w = (self.phys_w as f32 / new_scale).round() as i32;
-                    let h = (self.phys_h as f32 / new_scale).round() as i32;
-                    if w > 0 {
-                        self.win_w = w;
-                    }
-                    if h > 0 {
-                        self.win_h = h;
-                    }
+                    self.need_relayout = true;
+                }
+                // Пересчитываем логический размер из физических габаритов окна
+                // всегда: phys_w/phys_h могли обновиться раньше, чем scale.
+                let w = (self.phys_w as f32 / self.scale).round() as i32;
+                let h = (self.phys_h as f32 / self.scale).round() as i32;
+                if w > 0 && h > 0 && (w != self.win_w || h != self.win_h) {
+                    self.win_w = w;
+                    self.win_h = h;
                     self.need_relayout = true;
                 }
             }

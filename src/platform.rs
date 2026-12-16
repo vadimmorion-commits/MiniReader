@@ -27,8 +27,8 @@ use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW}
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
     KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
-    MB_ICONERROR, MB_OK, MSG, SW_SHOW, SWP_NOZORDER, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
+    MB_ICONERROR, MB_OK, MSG, SW_SHOW, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
@@ -637,8 +637,10 @@ pub fn run(mut app: App) {
 
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let w = (screen_w * 85 / 100).min(1280 * 2);
-        let h = (screen_h * 80 / 100).min(900 * 2);
+        // GetSystemMetrics возвращает физические пиксели; окно создаём на 85%/80%
+        // экрана, но не больше физических габаритов (иначе правый край уедет).
+        let w = (screen_w * 85 / 100).min(1280 * 2).min(screen_w - 16);
+        let h = (screen_h * 80 / 100).min(900 * 2).min(screen_h - 40);
         let x = (screen_w - w) / 2;
         let y = (screen_h - h) / 2;
 
@@ -662,6 +664,12 @@ pub fn run(mut app: App) {
         HWND_MAIN = hwnd;
         DragAcceptFiles(hwnd, 1);
         ShowWindow(hwnd, SW_SHOW);
+        // WM_DPICHANGED при старте не приходит: сообщаем приложению текущий DPI
+        // окна, иначе логический размер останется посчитанным для 96 DPI.
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi > 0 {
+            dispatch(Event::DpiChanged(dpi, None));
+        }
         UpdateWindow(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -727,23 +735,6 @@ pub fn kill_timer() {
     }
 }
 
-/// Перемещает/меняет размер окна при смене DPI (предложение системы).
-pub fn apply_dpi_rect(rect: RECT) {
-    unsafe {
-        let hwnd = HWND_MAIN;
-        if !hwnd.is_null() {
-            SetWindowPos(
-                hwnd,
-                ptr::null_mut(),
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOZORDER,
-            );
-        }
-    }
-}
 
 pub fn error_box(text: &str) {
     unsafe {
