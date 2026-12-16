@@ -724,10 +724,10 @@ extern "system" {
         dy: i32,
         dw: i32,
         dh: i32,
-        sx: i32,
-        sy: i32,
-        sw: i32,
-        sh: i32,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
         unit: i32,
         attrs: *const c_void,
     ) -> i32;
@@ -823,7 +823,7 @@ pub fn load_image(path: &Path) -> Option<Image> {
                 let mut g: *mut c_void = ptr::null_mut();
                 if GdipGetImageGraphicsContext(thumb, &mut g) == 0 && !g.is_null() {
                     GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-                    GdipDrawImageRectRectI(g, bitmap, 0, 0, tw, th, 0, 0, w as i32, h as i32, 2, ptr::null());
+                    GdipDrawImageRectRectI(g, bitmap, 0, 0, tw, th, 0.0, 0.0, w as f32, h as f32, 2, ptr::null());
                     GdipDeleteGraphics(g);
                     GdipDisposeImage(bitmap);
                     return Some(Image { ptr: thumb, w: tw, h: th });
@@ -835,7 +835,30 @@ pub fn load_image(path: &Path) -> Option<Image> {
     }
 }
 
-/// Ищет PNG-иконку по имени в %APPDATA%\MiniReader\icons\<name>.png или рядом с exe в assets/icons/<name>.png.
+/// Встроенные PNG-иконки интерфейса (сгенерированы tools/make-ui-icons.mjs из набора AI Studio).
+const ICONS_EMBED: &[(&str, &[u8])] = &[
+    ("add-book", include_bytes!("../assets/icons/add-book.png")),
+    ("delete", include_bytes!("../assets/icons/delete.png")),
+    ("back-library", include_bytes!("../assets/icons/back-library.png")),
+    ("toc", include_bytes!("../assets/icons/toc.png")),
+    ("bookmarks", include_bytes!("../assets/icons/bookmarks.png")),
+    ("bookmark-add", include_bytes!("../assets/icons/bookmark-add.png")),
+    ("settings", include_bytes!("../assets/icons/settings.png")),
+    ("close-book", include_bytes!("../assets/icons/close-book.png")),
+    ("prev", include_bytes!("../assets/icons/prev.png")),
+    ("next", include_bytes!("../assets/icons/next.png")),
+    ("font-minus", include_bytes!("../assets/icons/font-minus.png")),
+    ("font-plus", include_bytes!("../assets/icons/font-plus.png")),
+    ("theme", include_bytes!("../assets/icons/theme.png")),
+    ("margins", include_bytes!("../assets/icons/margins.png")),
+    ("autoformat", include_bytes!("../assets/icons/autoformat.png")),
+    ("confirm", include_bytes!("../assets/icons/confirm.png")),
+    ("library", include_bytes!("../assets/icons/library.png")),
+    ("search", include_bytes!("../assets/icons/search.png")),
+];
+
+/// Ищет PNG-иконку по имени в %APPDATA%\MiniReader\icons\<name>.png, рядом с exe в assets/icons/<name>.png,
+/// а если файлов нет — распаковывает встроенную иконку в %APPDATA%\MiniReader\icons\builtin\<name>.png.
 fn resolve_icon_path(name: &str) -> Option<PathBuf> {
     let fname = format!("{}.png", name);
     let user_p = crate::store::user_icons_dir().join(&fname);
@@ -853,6 +876,14 @@ fn resolve_icon_path(name: &str) -> Option<PathBuf> {
     let cwd = PathBuf::from("assets").join("icons").join(&fname);
     if cwd.exists() {
         return Some(cwd);
+    }
+    if let Some((_, bytes)) = ICONS_EMBED.iter().find(|(n, _)| *n == name) {
+        let dir = crate::store::user_icons_dir().join("builtin");
+        let path = dir.join(&fname);
+        let ok = std::fs::metadata(&path).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
+        if ok || (std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, bytes).is_ok()) {
+            return Some(path);
+        }
     }
     None
 }
@@ -872,7 +903,7 @@ impl Painter {
         );
         self.with_gp_device(|g| unsafe {
             GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-            GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0, 0, img.w, img.h, 2 /* UnitPixel */, ptr::null());
+            GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0.0, 0.0, img.w as f32, img.h as f32, 2 /* UnitPixel */, ptr::null());
         });
     }
 
@@ -918,7 +949,7 @@ impl Painter {
                 if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
                     GdipSetImageAttributesColorMatrix(attrs, 0, 1, &cm, ptr::null(), 0);
                     GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-                    GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0, 0, img.w, img.h, 2, attrs);
+                    GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0.0, 0.0, img.w as f32, img.h as f32, 2, attrs);
                     GdipDisposeImageAttributes(attrs);
                     ok = true;
                 }
