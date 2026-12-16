@@ -104,6 +104,19 @@ impl App {
             self.paint_confirm(p, &pal, &conf);
             self.hits.drain(..base);
         }
+        // Наведение мыши: в режиме «мышь и клавиатура» подсвечиваем элемент под курсором.
+        if self.confirm.is_none() && self.mouse_mode() {
+            if let Some((px, py)) = self.pointer {
+                let (ix, iy) = (px.round() as i32, py.round() as i32);
+                if let Some(h) = self.hits.iter().rev().find(|h| {
+                    let (x, y, w, hh) = h.rect;
+                    ix >= x && ix < x + w && iy >= y && iy < y + hh
+                }) {
+                    let (x, y, w, hh) = h.rect;
+                    p.border_round_rect(x + 1, y + 1, w - 2, hh - 2, 12, pal.accent, 2);
+                }
+            }
+        }
         if let Some(msg) = self.toast.clone() {
             self.paint_toast(p, &pal, &msg);
         }
@@ -621,7 +634,7 @@ impl App {
 
     fn paint_settings(&mut self, p: &Painter, pal: &Palette, rx: i32, rows_top: i32, rw: i32, rows_h: i32) {
         let s = self.store.settings.clone();
-        let rows: [(&str, u8); 14] = [
+        let rows: [(&str, u8); 17] = [
             ("Шрифт", 0),
             ("Размер шрифта", 1),
             ("Межстрочный интервал", 2),
@@ -636,6 +649,9 @@ impl App {
             ("Зоны касания", 11),
             ("Панели при открытии", 12),
             ("Закрыть книгу и сбросить страницу", 13),
+            ("Режим ввода", 14),
+            ("Автообновление", 15),
+            ("Обновления", 16),
         ];
         let row_h = 48;
         let close_row_h = 62;
@@ -797,13 +813,46 @@ impl App {
                                 }
                             }
                         }
-                        _ => {
+                        12 => {
                             let label = if s.panels { "Вкл" } else { "Выкл" };
                             let bwid = 96.min(cw);
                             if visible {
                                 self.chip(p, pal, x1, cy, bwid, ch, label, s.panels, true, Action::TogglePanelsDefault);
                             } else {
                                 self.chip_nohit(p, pal, x1, cy, bwid, ch, label, s.panels);
+                            }
+                        }
+                        14 => {
+                            let cwid = (cw - 2 * 6) / 3;
+                            for (ii, (_, ilabel)) in INPUTS.iter().enumerate() {
+                                let sel = s.input == INPUTS[ii].0;
+                                let ix = x1 + ii as i32 * (cwid + 6);
+                                if visible {
+                                    self.chip(p, pal, ix, cy, cwid, ch, ilabel, sel, true, Action::SetInput(ii));
+                                } else {
+                                    self.chip_nohit(p, pal, ix, cy, cwid, ch, ilabel, sel);
+                                }
+                            }
+                        }
+                        15 => {
+                            let label = if s.updates { "Вкл" } else { "Выкл" };
+                            let bwid = 96.min(cw);
+                            if visible {
+                                self.chip(p, pal, x1, cy, bwid, ch, label, s.updates, true, Action::ToggleUpdates);
+                            } else {
+                                self.chip_nohit(p, pal, x1, cy, bwid, ch, label, s.updates);
+                            }
+                        }
+                        _ => {
+                            let (label, action) = match &self.update {
+                                Some(info) => (format!("Установить версию {}", info.version), Action::InstallUpdate),
+                                None => ("Проверить обновления".to_string(), Action::CheckUpdates),
+                            };
+                            let bwid = (cw - 20).min(300).max(140);
+                            p.round_rect(x1, cy, bwid, ch, 10, pal.surface2);
+                            p.text_box(&label, x1, cy, bwid, ch, sans(14, true), pal.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+                            if visible {
+                                self.hit(x1, cy, bwid, ch, action);
                             }
                         }
                     }

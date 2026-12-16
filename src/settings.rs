@@ -12,6 +12,12 @@ pub const THEMES: [(&str, &str, u32); 4] = [
 
 pub const FONTS: [(&str, &str); 2] = [("serif", "С засечками"), ("sans", "Без засечек")];
 
+pub const INPUTS: [(&str, &str); 3] = [
+    ("auto", "Авто"),
+    ("touch", "Сенсор"),
+    ("mouse", "Мышь и клавиатура"),
+];
+
 pub const OVERLAPS: [f64; 5] = [0.0, 0.05, 0.10, 0.15, 0.20];
 
 pub const ZONES: [(&str, &str, &str); 2] = [
@@ -44,6 +50,10 @@ pub struct Settings {
     pub pad_v: f64,
     /// Автоформатирование текста: склейка разорванных строк, типографика.
     pub autoformat: bool,
+    /// Автопроверка обновлений на GitHub Releases.
+    pub updates: bool,
+    /// Режим ввода: auto / touch / mouse.
+    pub input: String,
 }
 
 impl Default for Settings {
@@ -63,6 +73,8 @@ impl Default for Settings {
             margin_x: 16.0,
             pad_v: 12.0,
             autoformat: true,
+            updates: true,
+            input: "auto".into(),
         }
     }
 }
@@ -104,6 +116,11 @@ impl Settings {
             margin_x: clamp_num(raw.get("marginX").and_then(|v| v.as_f64()), MARGIN_X_RANGE, d.margin_x).round(),
             pad_v: clamp_num(raw.get("padV").and_then(|v| v.as_f64()), PAD_V_RANGE, d.pad_v).round(),
             autoformat: raw.get("autoformat").and_then(|v| v.as_bool()).unwrap_or(d.autoformat),
+            updates: raw.get("updates").and_then(|v| v.as_bool()).unwrap_or(d.updates),
+            input: {
+                let input = raw.str_or("input", &d.input);
+                if INPUTS.iter().any(|(id, _)| *id == input) { input } else { d.input }
+            },
         }
     }
 
@@ -124,6 +141,8 @@ impl Settings {
             ("marginX".into(), num(self.margin_x)),
             ("padV".into(), num(self.pad_v)),
             ("autoformat".into(), Json::Bool(self.autoformat)),
+            ("updates".into(), Json::Bool(self.updates)),
+            ("input".into(), s(&self.input)),
         ])
     }
 }
@@ -141,6 +160,8 @@ mod tests {
         assert_eq!(s.margin_x, 16.0);
         assert_eq!(s.pad_v, 12.0);
         assert!(s.autoformat);
+        assert!(s.updates);
+        assert_eq!(s.input, "auto");
     }
 
     #[test]
@@ -169,6 +190,8 @@ mod tests {
         s.margin_x = 40.0;
         s.pad_v = 20.0;
         s.autoformat = false;
+        s.updates = false;
+        s.input = "mouse".into();
         let back = Settings::sanitize(Json::parse(&s.to_json().to_string()).as_ref());
         assert_eq!(s, back);
     }

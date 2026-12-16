@@ -22,17 +22,19 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
-    KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW,
+    KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
     MB_ICONERROR, MB_OK, MSG, SW_SHOW, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SM_DIGITIZER, SM_MAXIMUMTOUCHES};
 
 use crate::app::App;
 
@@ -42,11 +44,14 @@ pub enum Event {
     DpiChanged(u32, Option<RECT>),
     PointerDown(f32, f32),
     PointerMove(f32, f32),
+    Hover(f32, f32),
     PointerUp(f32, f32),
+    PointerLeave,
     Wheel(i32),
     Key(u32),
     DropFiles(Vec<String>),
     Timer(usize),
+    UpdateFound(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -472,8 +477,40 @@ fn dispatch(ev: Event) {
     }
 }
 
+/// Сообщение из фонового потока: проверка обновлений завершена.
+pub const WM_APP_UPDATE: u32 = 0x8000 + 1;
+
+pub fn post_update_found(found: bool) {
+    unsafe {
+        let hwnd = HWND_MAIN;
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, WM_APP_UPDATE, usize::from(found), 0);
+        }
+    }
+}
+
+/// Завершает цикл сообщений (используется после перезапуска обновления).
+pub fn quit_app() {
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
+
+/// Есть ли на устройстве сенсорный ввод (тачскрин/дигитайзер).
+pub fn has_touch() -> bool {
+    unsafe {
+        let digitizer = GetSystemMetrics(SM_DIGITIZER);
+        let touches = GetSystemMetrics(SM_MAXIMUMTOUCHES);
+        (digitizer & 0x01) != 0 && touches > 0
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_APP_UPDATE => {
+            dispatch(Event::UpdateFound(wparam != 0));
+            0
+        }
         WM_PAINT => {
             paint(hwnd);
             0
@@ -503,11 +540,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEMOVE => {
             let state = wparam & 0x0001; // MK_LBUTTON
+            let x = (lparam & 0xffff) as i16 as f32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as f32;
             if state != 0 {
-                let x = (lparam & 0xffff) as i16 as f32;
-                let y = ((lparam >> 16) & 0xffff) as i16 as f32;
                 dispatch(Event::PointerMove(x, y));
+            } else {
+                // Наведение курсора: нужно для подсветки и режима «мышь».
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+                dispatch(Event::Hover(x, y));
             }
+            0
+        }
+        WM_MOUSELEAVE => {
+            dispatch(Event::PointerLeave);
             0
         }
         WM_LBUTTONUP => {

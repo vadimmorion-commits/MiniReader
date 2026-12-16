@@ -66,6 +66,10 @@ pub enum Action {
     PadDelta(i32),
     ToggleAutoformat,
     AskCloseBook,
+    SetInput(usize),
+    ToggleUpdates,
+    CheckUpdates,
+    InstallUpdate,
 }
 
 pub struct Hit {
@@ -116,6 +120,13 @@ pub struct App {
 
     pub need_relayout: bool,
     pub need_save: bool,
+
+    /// Курсор мыши в логических координатах (для подсветки наведения).
+    pub pointer: Option<(f32, f32)>,
+    /// Найденное обновление (если есть).
+    pub update: Option<crate::update::UpdateInfo>,
+    pub update_manual: bool,
+    pub update_checking: bool,
 
     down: Option<(f32, f32)>,
     drag_ctx: ScrollCtx,
@@ -180,6 +191,10 @@ impl App {
             covers: HashMap::new(),
             need_relayout: false,
             need_save: false,
+            pointer: None,
+            update: None,
+            update_manual: false,
+            update_checking: false,
             down: None,
             drag_ctx: ScrollCtx::None,
             drag_start_scroll: 0.0,
@@ -189,7 +204,36 @@ impl App {
 
     /// Вызывается из platform::run после загрузки шрифтов и GDI+:
     /// автоматически открывает последнюю читавшуюся книгу на её странице.
+    /// Режим ввода с учётом настройки и наличия тачскрина.
+    pub fn mouse_mode(&self) -> bool {
+        match self.store.settings.input.as_str() {
+            "touch" => false,
+            "mouse" => true,
+            _ => !platform::has_touch(),
+        }
+    }
+
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_manual = manual;
+        std::thread::spawn(move || {
+            if !manual {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            let info = crate::update::check();
+            crate::update::set_found(info);
+            platform::post_update_found(true);
+        });
+    }
+
     pub fn startup(&mut self) {
+        crate::update::cleanup_old();
+        if self.store.settings.updates {
+            self.spawn_update_check(false);
+        }
         if let Some(id) = self.store.last_book.clone() {
             if self.store.is_active(&id) {
                 if let Some(idx) = self.store.books.iter().position(|b| b.id == id) {
@@ -325,9 +369,17 @@ impl App {
                     self.need_relayout = true;
                 }
             }
-            Event::PointerDown(x, y) => self.pointer_down(x / self.scale, y / self.scale),
-            Event::PointerMove(x, y) => self.pointer_move(x / self.scale, y / self.scale),
+            Event::PointerDown(x, y) => {
+                self.pointer = Some((x / self.scale, y / self.scale));
+                self.pointer_down(x / self.scale, y / self.scale);
+            }
+            Event::PointerMove(x, y) => {
+                self.pointer = Some((x / self.scale, y / self.scale));
+                self.pointer_move(x / self.scale, y / self.scale);
+            }
+            Event::Hover(x, y) => self.pointer = Some((x / self.scale, y / self.scale)),
             Event::PointerUp(x, y) => self.pointer_up(x / self.scale, y / self.scale),
+            Event::PointerLeave => self.pointer = None,
             Event::Wheel(delta) => self.on_wheel(delta as f64 / 120.0),
             Event::Key(vk) => self.on_key(vk),
             Event::DropFiles(paths) => {
@@ -338,6 +390,16 @@ impl App {
             Event::Timer(_) => {
                 self.toast = None;
                 self.toast_timer = false;
+            }
+            Event::UpdateFound(_) => {
+                self.update_checking = false;
+                if let Some(info) = crate::update::take_found() {
+                    self.set_toast(&format!("Доступно обновление {}", info.version));
+                    self.update = Some(info);
+                } else if self.update_manual {
+                    self.set_toast("У вас последняя версия");
+                }
+                self.update_manual = false;
             }
         }
     }
@@ -785,6 +847,38 @@ impl App {
             }
             Action::AskCloseBook => {
                 self.confirm = Some(Confirm::CloseBook);
+            }
+            Action::SetInput(i) => {
+                if let Some((id, _)) = INPUTS.get(i) {
+                    self.store.settings.input = id.to_string();
+                    self.need_save = true;
+                }
+            }
+            Action::ToggleUpdates => {
+                self.store.settings.updates = !self.store.settings.updates;
+                self.need_save = true;
+                if self.store.settings.updates && self.update.is_none() {
+                    self.spawn_update_check(false);
+                }
+            }
+            Action::CheckUpdates => {
+                if self.update_checking {
+                    self.set_toast("Проверяю обновления…");
+                } else {
+                    self.spawn_update_check(true);
+                    self.set_toast("Проверяю обновления…");
+                }
+            }
+            Action::InstallUpdate => {
+                if let Some(info) = self.update.clone() {
+                    self.store.save();
+                    self.set_toast(&format!("Устанавливаю {}…", info.version));
+                    if crate::update::install(&info) {
+                        platform::quit_app();
+                    } else {
+                        self.set_toast("Не удалось установить обновление");
+                    }
+                }
             }
         }
         if self.reader.is_some() {
