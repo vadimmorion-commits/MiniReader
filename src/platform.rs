@@ -463,22 +463,32 @@ impl Painter {
         }
     }
 
+    /// Рисование GDI+ в координатах устройства: на время вызова DC переводится
+    /// в MM_TEXT, иначе GDI+ сам применит масштаб MM_ANISOTROPIC повторно.
+    fn with_gp_device(&self, f: impl FnOnce(*mut c_void)) {
+        unsafe {
+            let saved = SaveDC(self.hdc);
+            SetMapMode(self.hdc, MM_TEXT);
+            let mut g: *mut c_void = ptr::null_mut();
+            if GdipCreateFromHDC(self.hdc, &mut g) == 0 && !g.is_null() {
+                f(g);
+                GdipDeleteGraphics(g);
+            }
+            RestoreDC(self.hdc, saved);
+        }
+    }
+
     /// Сглаженная (GDI+) отрисовка скруглённой фигуры в координатах устройства.
     fn aa_round_shape(&self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Option<u32>, stroke: Option<(u32, f32)>) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
         let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
-        unsafe {
-            let mut g: *mut c_void = ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut g) != 0 || g.is_null() {
-                return;
-            }
+        self.with_gp_device(|g| unsafe {
             GdipSetSmoothingMode(g, 4 /* AntiAlias */);
             GdipSetPixelOffsetMode(g, 4 /* Half */);
             let mut path: *mut c_void = ptr::null_mut();
             if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
-                GdipDeleteGraphics(g);
                 return;
             }
             // Замкнутый контур: четыре дуги по углам + прямые стороны.
@@ -507,8 +517,7 @@ impl Painter {
                 }
             }
             GdipDeletePath(path);
-            GdipDeleteGraphics(g);
-        }
+        });
     }
 
     pub fn round_rect(&self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
@@ -861,15 +870,10 @@ impl Painter {
             (w as f32 * s).round().max(1.0) as i32,
             (h as f32 * s).round().max(1.0) as i32,
         );
-        unsafe {
-            let mut g: *mut c_void = ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut g) != 0 || g.is_null() {
-                return;
-            }
+        self.with_gp_device(|g| unsafe {
             GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
             GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0, 0, img.w, img.h, 2 /* UnitPixel */, ptr::null());
-            GdipDeleteGraphics(g);
-        }
+        });
     }
 
     /// Рисует PNG-иконку из слота `assets/icons/<name>.png` с перекраской в `tint_color`
@@ -908,13 +912,9 @@ impl Painter {
                 (size as f32 * s).round().max(1.0) as i32,
                 (size as f32 * s).round().max(1.0) as i32,
             );
-            unsafe {
-                let mut g: *mut c_void = ptr::null_mut();
-                if GdipCreateFromHDC(self.hdc, &mut g) != 0 || g.is_null() {
-                    return false;
-                }
+            let mut ok = false;
+            self.with_gp_device(|g| unsafe {
                 let mut attrs: *mut c_void = ptr::null_mut();
-                let mut ok = false;
                 if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
                     GdipSetImageAttributesColorMatrix(attrs, 0, 1, &cm, ptr::null(), 0);
                     GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
@@ -922,9 +922,8 @@ impl Painter {
                     GdipDisposeImageAttributes(attrs);
                     ok = true;
                 }
-                GdipDeleteGraphics(g);
-                ok
-            }
+            });
+            ok
         })
     }
 }
