@@ -608,6 +608,7 @@ enum Icon {
     Confirm,
     Library,
     Search,
+    Fullscreen,
 }
 
 impl Icon {
@@ -631,6 +632,7 @@ impl Icon {
             Icon::Confirm => "confirm",
             Icon::Library => "library",
             Icon::Search => "search",
+            Icon::Fullscreen => "fullscreen",
         }
     }
 }
@@ -719,6 +721,14 @@ fn draw_icon(p: &Painter, icon: Icon, x: i32, y: i32, size: i32, color: u32) {
             let sr = (r as f32 * 0.72).round() as i32;
             p.circle_outline(cx - 2, cy - 2, sr, color, t);
             p.line(cx + sr / 2, cy + sr / 2, cx + r, cy + r, color, t);
+        }
+        Icon::Fullscreen => {
+            let k = (r as f32 * 0.75).round() as i32;
+            p.line(cx - k, cy - k, cx + k, cy + k, color, t);
+            p.line(cx + k, cy - k, cx + k, cy - k + t * 3, color, t);
+            p.line(cx + k, cy - k, cx + k - t * 3, cy - k, color, t);
+            p.line(cx - k, cy + k, cx - k, cy + k - t * 3, color, t);
+            p.line(cx - k, cy + k, cx - k + t * 3, cy + k, color, t);
         }
     }
 }
@@ -1679,7 +1689,7 @@ impl App {
                 self.btn_fill(pal, bx, by, fs_w, btn_h, false, true)
             };
             p.round_rect(bx, by, fs_w, btn_h, tok.radius_btn, fbg);
-            p.text_center(if self.fullscreen { "⤡" } else { "⤢" }, bx, by, fs_w, btn_h, sans(14, true), ffg);
+            draw_icon(p, Icon::Fullscreen, bx + (fs_w - tok.icon_sm) / 2, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, ffg);
             self.hit(bx, by, fs_w, btn_h, tok.radius_btn, Action::ToggleFullscreen);
         }
 

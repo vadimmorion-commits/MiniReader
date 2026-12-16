@@ -215,6 +215,7 @@ const ICONS = {
     ],
   },
   search: { strokes: ['m15.3 15.3 4.2 4.2'], circles: [[10.8, 10.8, 6]] },
+  fullscreen: { strokes: ['M13 4.5h6.5V11', 'M19.5 4.5 13.5 10.5', 'M11 19.5H4.5V13', 'M4.5 19.5 10.5 13'] },
 };
 
 function renderIcon(spec) {

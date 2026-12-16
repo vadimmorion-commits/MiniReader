@@ -855,6 +855,7 @@ const ICONS_EMBED: &[(&str, &[u8])] = &[
     ("confirm", include_bytes!("../assets/icons/confirm.png")),
     ("library", include_bytes!("../assets/icons/library.png")),
     ("search", include_bytes!("../assets/icons/search.png")),
+    ("fullscreen", include_bytes!("../assets/icons/fullscreen.png")),
 ];
 
 /// Ищет PNG-иконку по имени в %APPDATA%\MiniReader\icons\<name>.png, рядом с exe в assets/icons/<name>.png,
