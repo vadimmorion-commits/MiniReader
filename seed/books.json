@@ -1,0 +1,22 @@
+{
+  "books": [
+    {
+      "file": "kapitanskaya-dochka.fb2",
+      "format": "fb2",
+      "title": "Капитанская дочка",
+      "author": "Александр Сергеевич Пушкин"
+    },
+    {
+      "file": "shinel.epub",
+      "format": "epub",
+      "title": "Шинель",
+      "author": "Николай Васильевич Гоголь"
+    },
+    {
+      "file": "mumu.txt",
+      "format": "txt",
+      "title": "Муму",
+      "author": "Иван Сергеевич Тургенев"
+    }
+  ]
+}

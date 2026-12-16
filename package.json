@@ -1,0 +1,13 @@
+{
+  "name": "minireader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Компактная читалка для сенсорного планшета: листание на 90% экрана с перекрытием 10%, крупные кнопки, пересчёт страниц при повороте",
+  "type": "module",
+  "scripts": {
+    "start": "node tools/serve.mjs",
+    "test": "node --test --test-isolation=none",
+    "seed": "node tools/make-seed.mjs",
+    "icons": "node tools/make-icons.mjs"
+  }
+}

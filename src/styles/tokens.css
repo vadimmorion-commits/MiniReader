@@ -1,0 +1,211 @@
+/* MiniReader design tokens.
+   Direction: "paper edition" — warm paper, ink, one terracotta accent.
+   Display face: PT Serif. Text face: PT Sans. */
+
+@font-face {
+  font-family: 'PT Serif';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../../assets/fonts/ptserif-cyrillic-400-normal.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+2116;
+}
+@font-face {
+  font-family: 'PT Serif';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../../assets/fonts/ptserif-latin-400-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+20AC, U+2122, U+2212, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'PT Serif';
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../../assets/fonts/ptserif-cyrillic-400-italic.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+2116;
+}
+@font-face {
+  font-family: 'PT Serif';
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../../assets/fonts/ptserif-latin-400-italic.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+20AC, U+2122, U+2212, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'PT Serif';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('../../assets/fonts/ptserif-cyrillic-700-normal.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+2116;
+}
+@font-face {
+  font-family: 'PT Serif';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('../../assets/fonts/ptserif-latin-700-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+20AC, U+2122, U+2212, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'PT Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../../assets/fonts/ptsans-cyrillic-400-normal.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+2116;
+}
+@font-face {
+  font-family: 'PT Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../../assets/fonts/ptsans-latin-400-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+20AC, U+2122, U+2212, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'PT Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('../../assets/fonts/ptsans-cyrillic-700-normal.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+2116;
+}
+@font-face {
+  font-family: 'PT Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('../../assets/fonts/ptsans-latin-700-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+20AC, U+2122, U+2212, U+FEFF, U+FFFD;
+}
+
+:root {
+  --font-display: 'PT Serif', Georgia, 'Times New Roman', serif;
+  --font-text: 'PT Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+
+  /* Type scale (1.2 ratio, six steps) */
+  --fs-xs: 0.8125rem;
+  --fs-sm: 0.9375rem;
+  --fs-md: 1.0625rem;
+  --fs-lg: 1.375rem;
+  --fs-xl: 1.75rem;
+  --fs-2xl: clamp(2rem, 1.4rem + 2.4vw, 2.875rem);
+
+  /* Spacing (4px base) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+  --sp-8: 64px;
+
+  /* Radii and shadows */
+  --r-sm: 10px;
+  --r-md: 18px;
+  --r-pill: 999px;
+  --shadow-1: 0 1px 2px rgba(28, 20, 12, 0.08), 0 2px 10px rgba(28, 20, 12, 0.06);
+  --shadow-2: 0 16px 48px rgba(20, 14, 8, 0.28);
+
+  /* Touch */
+  --tap: 48px;
+  --tap-lg: 64px;
+
+  /* Motion */
+  --dur-fast: 140ms;
+  --dur-mid: 260ms;
+  --dur-slow: 360ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in: cubic-bezier(0.5, 0, 0.9, 0.4);
+}
+
+/* Themes: --bg/--surface/--text/--muted/--accent/--border for chrome and
+   --page-* for the reading surface. Contrast of text on its background ≥ 4.5:1. */
+html[data-theme='paper'] {
+  --bg: #efe7d8;
+  --surface: #fbf6ec;
+  --surface-2: #f3ebdc;
+  --text: #2a2119;
+  --muted: #6b5d4e;
+  --accent: #9a3b22;
+  --accent-strong: #7d2f1b;
+  --accent-ink: #fff8f0;
+  --border: #d8cbb6;
+  --focus: #1d4e89;
+  --page-bg: #f8f1e3;
+  --page-text: #2a2119;
+  --page-muted: #7a6b59;
+  --page-accent: #8a3218;
+  --page-rule: #c9b99f;
+  --page-panel: rgba(248, 241, 227, 0.94);
+  --page-panel-border: #d8cbb6;
+  --overlay: rgba(30, 22, 14, 0.45);
+}
+
+html[data-theme='sepia'] {
+  --bg: #e6d3ac;
+  --surface: #f3e6c8;
+  --surface-2: #ead8b4;
+  --text: #33261a;
+  --muted: #6a5740;
+  --accent: #8c3a1c;
+  --accent-strong: #732e15;
+  --accent-ink: #fff6e8;
+  --border: #cdb78d;
+  --focus: #1d4e89;
+  --page-bg: #f3e6c8;
+  --page-text: #33261a;
+  --page-muted: #705c43;
+  --page-accent: #7d3016;
+  --page-rule: #bfa77c;
+  --page-panel: rgba(243, 230, 200, 0.94);
+  --page-panel-border: #cdb78d;
+  --overlay: rgba(40, 28, 12, 0.45);
+}
+
+html[data-theme='day'] {
+  --bg: #e6e6e1;
+  --surface: #fdfdfb;
+  --surface-2: #f1f1ed;
+  --text: #1c1c1c;
+  --muted: #5f5f5a;
+  --accent: #9a3b22;
+  --accent-strong: #7d2f1b;
+  --accent-ink: #fff8f0;
+  --border: #d3d3cd;
+  --focus: #1d4e89;
+  --page-bg: #fdfdfb;
+  --page-text: #1c1c1c;
+  --page-muted: #63635e;
+  --page-accent: #8a3218;
+  --page-rule: #c8c8c2;
+  --page-panel: rgba(253, 253, 251, 0.95);
+  --page-panel-border: #d3d3cd;
+  --overlay: rgba(20, 20, 20, 0.4);
+}
+
+html[data-theme='night'] {
+  --bg: #0d0f12;
+  --surface: #181b20;
+  --surface-2: #20242b;
+  --text: #e8e3d8;
+  --muted: #a39c8e;
+  --accent: #e2885a;
+  --accent-strong: #f09b70;
+  --accent-ink: #1a0f08;
+  --border: #2f3540;
+  --focus: #8ec5ff;
+  --page-bg: #15171b;
+  --page-text: #d9d3c6;
+  --page-muted: #938c7e;
+  --page-accent: #e8a172;
+  --page-rule: #3a4049;
+  --page-panel: rgba(24, 27, 32, 0.95);
+  --page-panel-border: #2f3540;
+  --overlay: rgba(0, 0, 0, 0.6);
+}

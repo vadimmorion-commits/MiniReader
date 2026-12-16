@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru" data-theme="paper">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8f1e3">
+  <meta name="description" content="MiniReader — компактная читалка для сенсорного планшета: одно касание пролистывает 90% экрана, 10% прочитанного остаётся видно; крупные кнопки и пересчёт страниц при повороте.">
+  <title>MiniReader — библиотека</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/icons/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icons/icon-192.png">
+  <link rel="stylesheet" href="src/styles/tokens.css">
+  <link rel="stylesheet" href="src/styles/app.css">
+  <link rel="stylesheet" href="src/styles/reader.css">
+</head>
+<body>
+  <div id="app">
+    <div class="reader">
+      <div class="reader-state" role="status" aria-label="Загружаем MiniReader">
+        <div class="reader-loading-lines" aria-hidden="true">
+          <div class="sk sk-line" style="width: 82%; height: 18px"></div>
+          <div class="sk sk-line" style="width: 100%; height: 18px"></div>
+          <div class="sk sk-line" style="width: 64%; height: 18px"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript>
+    <p style="padding: 24px; font-family: sans-serif">Для работы MiniReader нужен включённый JavaScript.</p>
+  </noscript>
+  <script type="module" src="src/ui/app.js"></script>
+</body>
+</html>
