@@ -14,13 +14,13 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontResourceExW, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
     GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC,
-    RoundRect, SaveDC, SelectObject, SetBkMode, SetMapMode, SetTextCharacterExtra, SetTextColor, SetViewportExtEx,
+    SaveDC, SelectObject, SetBkMode, SetMapMode, SetTextCharacterExtra, SetTextColor, SetViewportExtEx,
     SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, HDC, HFONT, MM_ANISOTROPIC, MM_TEXT,
-    MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TEXTMETRICW, TRANSPARENT,
+    MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -463,18 +463,68 @@ impl Painter {
         }
     }
 
+    /// Сглаженная (GDI+) отрисовка скруглённой фигуры в координатах устройства.
+    fn aa_round_shape(&self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Option<u32>, stroke: Option<(u32, f32)>) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
+        unsafe {
+            let mut g: *mut c_void = ptr::null_mut();
+            if GdipCreateFromHDC(self.hdc, &mut g) != 0 || g.is_null() {
+                return;
+            }
+            GdipSetSmoothingMode(g, 4 /* AntiAlias */);
+            GdipSetPixelOffsetMode(g, 4 /* Half */);
+            let mut path: *mut c_void = ptr::null_mut();
+            if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
+                GdipDeleteGraphics(g);
+                return;
+            }
+            // Замкнутый контур: четыре дуги по углам + прямые стороны.
+            if r > 0.0 {
+                let d = r * 2.0;
+                GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+                GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+                GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+                GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            } else {
+                GdipAddPathEllipse(path, x, y, w, h);
+            }
+            GdipClosePathFigure(path);
+            if let Some(col) = fill {
+                let mut br: *mut c_void = ptr::null_mut();
+                if GdipCreateSolidFill(0xFF00_0000 | col, &mut br) == 0 && !br.is_null() {
+                    GdipFillPath(g, br, path);
+                    GdipDeleteBrush(br);
+                }
+            }
+            if let Some((col, thickness)) = stroke {
+                let mut pen: *mut c_void = ptr::null_mut();
+                if GdipCreatePen1(0xFF00_0000 | col, thickness.max(1.0), 2 /* UnitPixel */, &mut pen) == 0 && !pen.is_null() {
+                    GdipDrawPath(g, pen, path);
+                    GdipDeletePen(pen);
+                }
+            }
+            GdipDeletePath(path);
+            GdipDeleteGraphics(g);
+        }
+    }
+
     pub fn round_rect(&self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
         if w <= 0 || h <= 0 {
             return;
         }
-        unsafe {
-            let old_brush = SelectObject(self.hdc, self.brush(color) as _);
-            let old_pen = SelectObject(self.hdc, GetStockObject(NULL_PEN));
-            let r = radius.min(w / 2).min(h / 2).max(0);
-            RoundRect(self.hdc, x, y, x + w, y + h, r * 2, r * 2);
-            SelectObject(self.hdc, old_pen);
-            SelectObject(self.hdc, old_brush);
-        }
+        let s = self.scale;
+        self.aa_round_shape(
+            x as f32 * s,
+            y as f32 * s,
+            w as f32 * s,
+            h as f32 * s,
+            radius as f32 * s,
+            Some(color & 0xffffff),
+            None,
+        );
     }
 
     pub fn border_rect(&self, x: i32, y: i32, w: i32, h: i32, color: u32, t: i32) {
@@ -488,16 +538,17 @@ impl Painter {
         if w <= 0 || h <= 0 {
             return;
         }
-        unsafe {
-            let old_brush = SelectObject(self.hdc, GetStockObject(NULL_BRUSH));
-            let pen = CreatePen(PS_SOLID, t, rgb(color));
-            let old_pen = SelectObject(self.hdc, pen as _);
-            let r = radius.min(w / 2).min(h / 2).max(0);
-            RoundRect(self.hdc, x + t / 2, y + t / 2, x + w - t / 2, y + h - t / 2, r * 2, r * 2);
-            SelectObject(self.hdc, old_pen);
-            SelectObject(self.hdc, old_brush);
-            DeleteObject(pen as _);
-        }
+        let s = self.scale;
+        let th = t.max(1) as f32 * s;
+        self.aa_round_shape(
+            x as f32 * s + th / 2.0,
+            y as f32 * s + th / 2.0,
+            w as f32 * s - th,
+            h as f32 * s - th,
+            (radius as f32 * s - th / 2.0).max(0.0),
+            None,
+            Some((color & 0xffffff, th)),
+        );
     }
 
     pub fn line(&self, x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32) {
@@ -512,25 +563,30 @@ impl Painter {
     }
 
     pub fn circle_outline(&self, cx: i32, cy: i32, r: i32, color: u32, width: i32) {
-        unsafe {
-            let old_brush = SelectObject(self.hdc, GetStockObject(NULL_BRUSH));
-            let pen = CreatePen(PS_SOLID, width.max(1), rgb(color));
-            let old_pen = SelectObject(self.hdc, pen as _);
-            Ellipse(self.hdc, cx - r, cy - r, cx + r, cy + r);
-            SelectObject(self.hdc, old_pen);
-            SelectObject(self.hdc, old_brush);
-            DeleteObject(pen as _);
+        if r <= 0 {
+            return;
         }
+        let s = self.scale;
+        let th = width.max(1) as f32 * s;
+        let rr = r as f32 * s;
+        self.aa_round_shape(
+            cx as f32 * s - rr + th / 2.0,
+            cy as f32 * s - rr + th / 2.0,
+            rr * 2.0 - th,
+            rr * 2.0 - th,
+            rr,
+            None,
+            Some((color & 0xffffff, th)),
+        );
     }
 
     pub fn circle_fill(&self, cx: i32, cy: i32, r: i32, color: u32) {
-        unsafe {
-            let old_brush = SelectObject(self.hdc, self.brush(color) as _);
-            let old_pen = SelectObject(self.hdc, GetStockObject(NULL_PEN));
-            Ellipse(self.hdc, cx - r, cy - r, cx + r, cy + r);
-            SelectObject(self.hdc, old_pen);
-            SelectObject(self.hdc, old_brush);
+        if r <= 0 {
+            return;
         }
+        let s = self.scale;
+        let rr = r as f32 * s;
+        self.aa_round_shape(cx as f32 * s - rr, cy as f32 * s - rr, rr * 2.0, rr * 2.0, rr, Some(color & 0xffffff), None);
     }
 
     pub fn push_clip(&self, x: i32, y: i32, w: i32, h: i32) -> i32 {
@@ -666,6 +722,19 @@ extern "system" {
         unit: i32,
         attrs: *const c_void,
     ) -> i32;
+    fn GdipSetSmoothingMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipCreatePath(fill_mode: i32, path: *mut *mut c_void) -> i32;
+    fn GdipDeletePath(path: *mut c_void) -> i32;
+    fn GdipClosePathFigure(path: *mut c_void) -> i32;
+    fn GdipAddPathArc(path: *mut c_void, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
+    fn GdipAddPathEllipse(path: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32;
+    fn GdipCreateSolidFill(argb: u32, brush: *mut *mut c_void) -> i32;
+    fn GdipDeleteBrush(brush: *mut c_void) -> i32;
+    fn GdipFillPath(graphics: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
+    fn GdipCreatePen1(argb: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
+    fn GdipDeletePen(pen: *mut c_void) -> i32;
+    fn GdipDrawPath(graphics: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
 }
 
 static GDIP_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
