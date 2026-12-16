@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2021"
 description = "Компактная нативная читалка книг для сенсорного планшета (Rust + Win32 GDI)"
 publish = false
+license = "MIT"
 
 [dependencies]
 windows-sys = { version = "0.59.0", features = [
