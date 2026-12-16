@@ -151,5 +151,6 @@ pub fn parse_txt(
         format: "txt".to_string(),
         chapters,
         cover: None,
+        notes: Vec::new(),
     })
 }

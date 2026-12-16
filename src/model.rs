@@ -90,6 +90,8 @@ pub struct Book {
     pub format: String,
     pub chapters: Vec<Chapter>,
     pub cover: Option<Vec<u8>>,
+    /// Сноски книги (id -> текст), например из <body name="notes"> в FB2.
+    pub notes: Vec<(String, String)>,
 }
 
 pub fn collapse_spaces(s: &str) -> String {

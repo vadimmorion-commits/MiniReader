@@ -1,16 +1,64 @@
 // Настройки чтения. Санитизируются при каждой загрузке, чтобы старое или
 // отредактированное значение не сломало вёрстку.
+// Совместимо с library.json v2 (новые поля опциональны и имеют безопасные значения по умолчанию).
 
 use crate::json::Json;
 
-pub const THEMES: [(&str, &str, u32); 4] = [
-    ("paper", "Бумага", 0xf4eee1),
-    ("sepia", "Сепия", 0xefdfbe),
-    ("day", "День", 0xfbfbf9),
-    ("night", "Ночь", 0x15171b),
+/// (id, отображаемое название, цвет превью-фона)
+pub const THEMES: [(&str, &str, u32); 8] = [
+    ("paper", "Бумага", 0xf3ede0),
+    ("sepia", "Сепия", 0xead9b7),
+    ("day", "День", 0xf8f8f6),
+    ("sage", "Шалфей", 0xe4ece3),
+    ("dusk", "Сумерки", 0x25272b),
+    ("night", "Ночь", 0x171513),
+    ("amber", "Янтарь", 0x18120c),
+    ("oled", "OLED", 0x000000),
 ];
 
-pub const FONTS: [(&str, &str); 2] = [("serif", "С засечками"), ("sans", "Без засечек")];
+/// В каждой теме доступно 4 синхронных оттенка (фон + текст + поверхности + акцент).
+pub const THEME_SHADE_COUNT: u8 = 4;
+
+pub fn theme_shade_labels(theme: &str) -> [&'static str; 4] {
+    match theme {
+        "paper" => ["Классика", "Слоновая кость", "Льняная", "Контраст"],
+        "sepia" => ["Пергамент", "Светлый чай", "Карамель", "Старая книга"],
+        "day" => ["Чистый лист", "Матовый", "Прохладный", "Яркий контраст"],
+        "sage" => ["Лист шалфея", "Мятный туман", "Мох и бумага", "Хвойный контраст"],
+        "dusk" => ["Графит", "Тёплый сланец", "Дымка", "Антрацит"],
+        "night" => ["Тёплая ночь", "Уголь", "Полночь", "Щадящий"],
+        "amber" => ["Янтарь", "Мёд и какао", "Уголёк", "Золотой контраст"],
+        "oled" => ["Тёплый белый", "Тихий серый", "Янтарный OLED", "Максимум"],
+        _ => ["Классика", "Слоновая кость", "Льняная", "Контраст"],
+    }
+}
+
+/// Встроенные и подобранные кириллические шрифты для чтения.
+/// Пользовательские TTF/OTF из %APPDATA%\MiniReader\fonts\ имеют префикс "custom:".
+pub const FONTS: [(&str, &str); 8] = [
+    ("serif", "PT Serif"),
+    ("literata", "Literata"),
+    ("lora", "Lora"),
+    ("merriweather", "Merriweather"),
+    ("plex", "IBM Plex Serif"),
+    ("georgia", "Georgia"),
+    ("sans", "PT Sans"),
+    ("segoe", "Segoe UI"),
+];
+
+pub const LIBRARY_VIEWS: [(&str, &str); 3] = [
+    ("large", "Крупные"),
+    ("medium", "Средние"),
+    ("compact", "Мелкие"),
+];
+
+pub const LIBRARY_SORTS: [(&str, &str); 3] = [
+    ("recent", "Недавние"),
+    ("title", "Название"),
+    ("author", "Автор"),
+];
+
+pub const RIGHT_ZONES: [f64; 3] = [0.40, 0.50, 0.60];
 
 pub const INPUTS: [(&str, &str); 3] = [
     ("auto", "Авто"),
@@ -30,6 +78,7 @@ pub const LINE_HEIGHT_RANGE: (f64, f64) = (1.25, 2.2);
 pub const MEASURE_RANGE: (f64, f64) = (24.0, 64.0);
 pub const MARGIN_X_RANGE: (f64, f64) = (0.0, 96.0);
 pub const PAD_V_RANGE: (f64, f64) = (0.0, 64.0);
+pub const LETTER_SPACING_RANGE: (f64, f64) = (-1.0, 3.0);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -38,6 +87,8 @@ pub struct Settings {
     pub measure: f64,
     pub font: String,
     pub theme: String,
+    /// Синхронный оттенок фона и текста внутри выбранной темы (0..=3).
+    pub theme_shade: u8,
     pub justify: bool,
     pub hyphens: bool,
     pub overlap: f64,
@@ -46,7 +97,7 @@ pub struct Settings {
     pub hint_seen: bool,
     /// Минимальные боковые поля страницы (логические px).
     pub margin_x: f64,
-    /// Вертикальные отступы страницы сверху и снизу (логические px).
+    /// Отступ страницы сверху и снизу (логические px).
     pub pad_v: f64,
     /// Автоформатирование текста: склейка разорванных строк, типографика.
     pub autoformat: bool,
@@ -54,6 +105,22 @@ pub struct Settings {
     pub updates: bool,
     /// Режим ввода: auto / touch / mouse.
     pub input: String,
+    /// Межбуквенный интервал (логические px, -1..=3).
+    pub letter_spacing: f64,
+    /// Следовать тёмной теме Windows (если включено, в тёмной системе переключает на «Ночь»).
+    pub auto_theme: bool,
+    /// Вид обложек в библиотеке: large / medium / compact.
+    pub library_view: String,
+    /// Сортировка библиотеки: recent / title / author.
+    pub library_sort: String,
+    /// Показывать нижние кнопки «Назад / Вперёд» (если выключено — тонкая строка прогресса 26px).
+    pub show_nav_buttons: bool,
+    /// Ширина правой зоны листания вперёд (0.40 / 0.50 / 0.60).
+    pub right_zone_pct: f64,
+    /// Плавная вертикальная прокрутка текста пальцем 1:1.
+    pub touch_scroll: bool,
+    /// Запрашивать подтверждение при нажатии на крестик закрытия окна (WM_CLOSE).
+    pub confirm_exit: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +131,7 @@ impl Default for Settings {
             measure: 38.0,
             font: "serif".into(),
             theme: "paper".into(),
+            theme_shade: 0,
             justify: true,
             hyphens: true,
             overlap: 0.1,
@@ -75,6 +143,14 @@ impl Default for Settings {
             autoformat: true,
             updates: true,
             input: "auto".into(),
+            letter_spacing: 0.0,
+            auto_theme: false,
+            library_view: "medium".into(),
+            library_sort: "recent".into(),
+            show_nav_buttons: true,
+            right_zone_pct: 0.50,
+            touch_scroll: true,
+            confirm_exit: true,
         }
     }
 }
@@ -90,6 +166,17 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+fn is_valid_font(font: &str) -> bool {
+    if FONTS.iter().any(|(id, _)| *id == font) {
+        return true;
+    }
+    if let Some(name) = font.strip_prefix("custom:") {
+        let trimmed = name.trim();
+        return !trimmed.is_empty() && trimmed.len() <= 80 && !trimmed.contains('\0');
+    }
+    false
+}
+
 impl Settings {
     pub fn sanitize(raw: Option<&Json>) -> Settings {
         let d = Settings::default();
@@ -98,15 +185,24 @@ impl Settings {
             return d;
         }
         let font = raw.str_or("font", &d.font);
-        let theme = raw.str_or("theme", &d.theme);
+        let raw_theme = raw.str_or("theme", &d.theme);
+        // Поддержка старого идентификатора "dark" → "oled" для обратной совместимости.
+        let theme = if raw_theme == "dark" { "oled".to_string() } else { raw_theme };
+        let theme_shade = clamp_num(
+            raw.get("themeShade").and_then(|v| v.as_f64()),
+            (0.0, (THEME_SHADE_COUNT - 1) as f64),
+            d.theme_shade as f64,
+        )
+        .round() as u8;
         let zones = raw.str_or("zones", &d.zones);
         let overlap = raw.get("overlap").and_then(|v| v.as_f64()).unwrap_or(d.overlap);
         Settings {
             font_size: clamp_num(raw.get("fontSize").and_then(|v| v.as_f64()), FONT_SIZE_RANGE, d.font_size).round(),
             line_height: round2(clamp_num(raw.get("lineHeight").and_then(|v| v.as_f64()), LINE_HEIGHT_RANGE, d.line_height)),
             measure: clamp_num(raw.get("measure").and_then(|v| v.as_f64()), MEASURE_RANGE, d.measure).round(),
-            font: if FONTS.iter().any(|(id, _)| *id == font) { font } else { d.font },
+            font: if is_valid_font(&font) { font } else { d.font },
             theme: if THEMES.iter().any(|(id, _, _)| *id == theme) { theme } else { d.theme },
+            theme_shade,
             justify: raw.get("justify").and_then(|v| v.as_bool()).unwrap_or(d.justify),
             hyphens: raw.get("hyphens").and_then(|v| v.as_bool()).unwrap_or(d.hyphens),
             overlap: if OVERLAPS.iter().any(|o| (o - overlap).abs() < 1e-9) { overlap } else { d.overlap },
@@ -121,6 +217,27 @@ impl Settings {
                 let input = raw.str_or("input", &d.input);
                 if INPUTS.iter().any(|(id, _)| *id == input) { input } else { d.input }
             },
+            letter_spacing: round2(clamp_num(
+                raw.get("letterSpacing").and_then(|v| v.as_f64()),
+                LETTER_SPACING_RANGE,
+                d.letter_spacing,
+            )),
+            auto_theme: raw.get("autoTheme").and_then(|v| v.as_bool()).unwrap_or(d.auto_theme),
+            library_view: {
+                let lv = raw.str_or("libraryView", &d.library_view);
+                if LIBRARY_VIEWS.iter().any(|(id, _)| *id == lv) { lv } else { d.library_view }
+            },
+            library_sort: {
+                let ls = raw.str_or("librarySort", &d.library_sort);
+                if LIBRARY_SORTS.iter().any(|(id, _)| *id == ls) { ls } else { d.library_sort }
+            },
+            show_nav_buttons: raw.get("showNavButtons").and_then(|v| v.as_bool()).unwrap_or(d.show_nav_buttons),
+            right_zone_pct: {
+                let rz = raw.get("rightZonePct").and_then(|v| v.as_f64()).unwrap_or(d.right_zone_pct);
+                if RIGHT_ZONES.iter().any(|z| (z - rz).abs() < 1e-6) { rz } else { d.right_zone_pct }
+            },
+            touch_scroll: raw.get("touchScroll").and_then(|v| v.as_bool()).unwrap_or(d.touch_scroll),
+            confirm_exit: raw.get("confirmExit").and_then(|v| v.as_bool()).unwrap_or(d.confirm_exit),
         }
     }
 
@@ -132,6 +249,7 @@ impl Settings {
             ("measure".into(), num(self.measure)),
             ("font".into(), s(&self.font)),
             ("theme".into(), s(&self.theme)),
+            ("themeShade".into(), num(self.theme_shade as f64)),
             ("justify".into(), Json::Bool(self.justify)),
             ("hyphens".into(), Json::Bool(self.hyphens)),
             ("overlap".into(), num(self.overlap)),
@@ -143,6 +261,14 @@ impl Settings {
             ("autoformat".into(), Json::Bool(self.autoformat)),
             ("updates".into(), Json::Bool(self.updates)),
             ("input".into(), s(&self.input)),
+            ("letterSpacing".into(), num(self.letter_spacing)),
+            ("autoTheme".into(), Json::Bool(self.auto_theme)),
+            ("libraryView".into(), s(&self.library_view)),
+            ("librarySort".into(), s(&self.library_sort)),
+            ("showNavButtons".into(), Json::Bool(self.show_nav_buttons)),
+            ("rightZonePct".into(), num(self.right_zone_pct)),
+            ("touchScroll".into(), Json::Bool(self.touch_scroll)),
+            ("confirmExit".into(), Json::Bool(self.confirm_exit)),
         ])
     }
 }
@@ -157,34 +283,41 @@ mod tests {
         assert_eq!(s.font_size, 24.0);
         assert_eq!(s.overlap, 0.1);
         assert_eq!(s.theme, "paper");
+        assert_eq!(s.theme_shade, 0);
         assert_eq!(s.margin_x, 16.0);
         assert_eq!(s.pad_v, 12.0);
         assert!(s.autoformat);
         assert!(s.updates);
         assert_eq!(s.input, "auto");
+        assert_eq!(s.letter_spacing, 0.0);
+        assert!(!s.auto_theme);
     }
 
     #[test]
     fn out_of_range_values_are_fixed() {
-        let raw = Json::parse(r#"{"fontSize":999,"lineHeight":0.1,"measure":-5,"font":"x","theme":"neon","overlap":0.33,"zones":"magic","justify":"yes","marginX":500,"padV":-10,"autoformat":"no"}"#);
+        let raw = Json::parse(r#"{"fontSize":999,"lineHeight":0.1,"measure":-5,"font":"x","theme":"neon","themeShade":99,"overlap":0.33,"zones":"magic","justify":"yes","marginX":500,"padV":-10,"autoformat":"no","letterSpacing":99}"#);
         let s = Settings::sanitize(raw.as_ref());
         assert_eq!(s.font_size, 48.0);
         assert_eq!(s.line_height, 1.25);
         assert_eq!(s.measure, 24.0);
         assert_eq!(s.font, "serif");
         assert_eq!(s.theme, "paper");
+        assert_eq!(s.theme_shade, 3);
         assert_eq!(s.overlap, 0.1);
         assert_eq!(s.zones, "wide");
         assert!(s.justify);
         assert_eq!(s.margin_x, 96.0);
         assert_eq!(s.pad_v, 0.0);
         assert!(s.autoformat);
+        assert_eq!(s.letter_spacing, 3.0);
     }
 
     #[test]
     fn roundtrip_json() {
         let mut s = Settings::default();
-        s.theme = "night".into();
+        s.theme = "amber".into();
+        s.theme_shade = 2;
+        s.font = "lora".into();
         s.font_size = 30.0;
         s.overlap = 0.2;
         s.margin_x = 40.0;
@@ -192,7 +325,26 @@ mod tests {
         s.autoformat = false;
         s.updates = false;
         s.input = "mouse".into();
+        s.letter_spacing = 0.5;
+        s.auto_theme = true;
         let back = Settings::sanitize(Json::parse(&s.to_json().to_string()).as_ref());
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn legacy_v2_json_remains_compatible() {
+        let legacy = Json::parse(r#"{"fontSize":22,"theme":"dark","font":"serif"}"#);
+        let s = Settings::sanitize(legacy.as_ref());
+        assert_eq!(s.font_size, 22.0);
+        assert_eq!(s.theme, "oled");
+        assert_eq!(s.theme_shade, 0);
+        assert_eq!(s.letter_spacing, 0.0);
+        assert!(!s.auto_theme);
+        assert_eq!(s.library_view, "medium");
+        assert_eq!(s.library_sort, "recent");
+        assert!(s.show_nav_buttons);
+        assert_eq!(s.right_zone_pct, 0.50);
+        assert!(s.touch_scroll);
+        assert!(s.confirm_exit);
     }
 }

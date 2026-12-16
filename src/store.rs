@@ -1,5 +1,7 @@
 // Хранилище библиотеки: книги и обложки сохраняются на диск, прогресс чтения
-// (якорь + страница + активность), закладки и настройки — в library.json.
+// (якорь + страница + активность), закладки и настройки — в library.json (v2).
+// Устойчивость к сбоям: резервная копия library.json.bak и восстановление книг
+// из каталога books/ при повреждении library.json.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +12,10 @@ use crate::json::{num, obj, s, Json};
 use crate::layout::Anchor;
 use crate::model::Book;
 use crate::settings::Settings;
+
+/// Максимальный размер файла книги (80 МБ) и обложки (8 МБ) для защиты от OOM.
+pub const MAX_BOOK_BYTES: u64 = 80 * 1024 * 1024;
+pub const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
 const SEED: [(&str, &[u8], &str, &str); 3] = [
     (
@@ -60,6 +66,8 @@ pub struct Store {
     pub bookmarks: Vec<(String, Vec<Bookmark>)>,
     /// Книга, открытая последней (для автопродолжения при запуске).
     pub last_book: Option<String>,
+    /// Сообщение о восстановлении, если library.json был повреждён.
+    pub recovery_notice: Option<String>,
 }
 
 pub fn now_ms() -> i64 {
@@ -78,6 +86,14 @@ pub fn data_dir() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MiniReader-data")
+}
+
+pub fn user_fonts_dir() -> PathBuf {
+    data_dir().join("fonts")
+}
+
+pub fn user_icons_dir() -> PathBuf {
+    data_dir().join("icons")
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -99,10 +115,122 @@ fn anchor_from_json(v: Option<&Json>) -> Anchor {
 }
 
 impl Store {
+    fn populate_from_json(&mut self, root: &Json) {
+        self.settings = Settings::sanitize(root.get("settings"));
+        self.last_book = root.get("lastBook").and_then(|v| v.as_str()).map(|x| x.to_string());
+        if let Some(arr) = root.get("books").and_then(|v| v.as_arr()) {
+            for b in arr {
+                let id = b.str_or("id", "");
+                if id.is_empty() {
+                    continue;
+                }
+                self.books.push(BookRecord {
+                    id,
+                    title: b.str_or("title", "Без названия"),
+                    author: b.str_or("author", ""),
+                    format: b.str_or("format", "txt"),
+                    source_name: b.str_or("sourceName", ""),
+                    size: b.get("size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
+                    added_at: b.get("addedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                });
+            }
+        }
+        if let Some(Json::Obj(items)) = root.get("progress") {
+            for (id, p) in items {
+                let percent = p.get("percent").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100);
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+                let pages = p.get("pages").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+                let active = p.get("active").and_then(|v| v.as_bool()).unwrap_or(percent > 0 || page > 1);
+                self.progress.push((
+                    id.clone(),
+                    Progress {
+                        anchor: anchor_from_json(p.get("anchor")),
+                        percent,
+                        page,
+                        pages,
+                        active,
+                        updated_at: p.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                    },
+                ));
+            }
+        }
+        if let Some(Json::Obj(items)) = root.get("bookmarks") {
+            for (id, list) in items {
+                let mut marks = Vec::new();
+                if let Some(arr) = list.as_arr() {
+                    for m in arr {
+                        marks.push(Bookmark {
+                            id: m.str_or("id", "m"),
+                            anchor: anchor_from_json(m.get("anchor")),
+                            percent: m.get("percent").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100),
+                            quote: m.str_or("quote", ""),
+                            created_at: m.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                        });
+                    }
+                }
+                self.bookmarks.push((id.clone(), marks));
+            }
+        }
+    }
+
+    /// Восстанавливает записи о книгах из файлов в books/, если library.json был повреждён.
+    fn recover_books_from_disk(&mut self) -> usize {
+        let books_dir = self.dir.join("books");
+        let Ok(entries) = fs::read_dir(&books_dir) else { return 0 };
+        let mut recovered = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| "txt".into());
+            if !matches!(ext.as_str(), "fb2" | "epub" | "txt") {
+                continue;
+            }
+            if self.books.iter().any(|b| b.id == stem) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else { continue };
+            if meta.len() > MAX_BOOK_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let file_name = format!("{}.{}", stem, ext);
+            let (title, author) = match parse_book(&file_name, &bytes, None, None) {
+                Ok(parsed) => {
+                    self.write_cover(stem, parsed.cover.as_deref());
+                    let t = if parsed.title.trim().is_empty() { stem.to_string() } else { parsed.title };
+                    (t, parsed.author.unwrap_or_default())
+                }
+                Err(_) => (stem.to_string(), String::new()),
+            };
+            self.books.push(BookRecord {
+                id: stem.to_string(),
+                title,
+                author,
+                format: ext,
+                source_name: file_name,
+                size: meta.len(),
+                added_at: now_ms(),
+            });
+            recovered += 1;
+        }
+        recovered
+    }
+
     pub fn open(dir: PathBuf) -> Store {
         let _ = fs::create_dir_all(dir.join("books"));
         let _ = fs::create_dir_all(dir.join("covers"));
+        let _ = fs::create_dir_all(dir.join("fonts"));
+
         let path = dir.join("library.json");
+        let bak_path = dir.join("library.json.bak");
+        let file_existed = path.exists();
         let text = fs::read_to_string(&path).ok();
         let parsed = text.as_deref().and_then(Json::parse);
 
@@ -113,70 +241,36 @@ impl Store {
             progress: Vec::new(),
             bookmarks: Vec::new(),
             last_book: None,
+            recovery_notice: None,
         };
 
         if let Some(root) = &parsed {
-            store.settings = Settings::sanitize(root.get("settings"));
-            store.last_book = root.get("lastBook").and_then(|v| v.as_str()).map(|x| x.to_string());
-            if let Some(arr) = root.get("books").and_then(|v| v.as_arr()) {
-                for b in arr {
-                    let id = b.str_or("id", "");
-                    if id.is_empty() {
-                        continue;
-                    }
-                    store.books.push(BookRecord {
-                        id,
-                        title: b.str_or("title", "Без названия"),
-                        author: b.str_or("author", ""),
-                        format: b.str_or("format", "txt"),
-                        source_name: b.str_or("sourceName", ""),
-                        size: b.get("size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
-                        added_at: b.get("addedAt").and_then(|v| v.as_i64()).unwrap_or(0),
-                    });
-                }
-            }
-            if let Some(Json::Obj(items)) = root.get("progress") {
-                for (id, p) in items {
-                    let percent = p.get("percent").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100);
-                    let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
-                    let pages = p.get("pages").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
-                    let active = p.get("active").and_then(|v| v.as_bool()).unwrap_or(percent > 0 || page > 1);
-                    store.progress.push((
-                        id.clone(),
-                        Progress {
-                            anchor: anchor_from_json(p.get("anchor")),
-                            percent,
-                            page,
-                            pages,
-                            active,
-                            updated_at: p.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0),
-                        },
-                    ));
-                }
-            }
-            if let Some(Json::Obj(items)) = root.get("bookmarks") {
-                for (id, list) in items {
-                    let mut marks = Vec::new();
-                    if let Some(arr) = list.as_arr() {
-                        for m in arr {
-                            marks.push(Bookmark {
-                                id: m.str_or("id", "m"),
-                                anchor: anchor_from_json(m.get("anchor")),
-                                percent: m.get("percent").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100),
-                                quote: m.str_or("quote", ""),
-                                created_at: m.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0),
-                            });
-                        }
-                    }
-                    store.bookmarks.push((id.clone(), marks));
+            store.populate_from_json(root);
+        } else if file_existed {
+            // library.json существует, но повреждён: делаем резервную копию и восстанавливаемся.
+            let corrupt_name = format!("library.json.corrupt.{}", now_ms());
+            let _ = fs::copy(&path, dir.join(corrupt_name));
+            let bak_parsed = fs::read_to_string(&bak_path).ok().as_deref().and_then(Json::parse);
+            if let Some(bak_root) = bak_parsed {
+                store.populate_from_json(&bak_root);
+                store.recovery_notice = Some("Библиотека восстановлена из резервной копии".into());
+                store.save();
+            } else {
+                let n = store.recover_books_from_disk();
+                if n > 0 {
+                    store.recovery_notice = Some(format!("Восстановлено книг из папки: {}", n));
+                    store.save();
                 }
             }
         }
 
-        // Первый запуск: импортируем встроенные демо-книги.
-        if parsed.is_none() && store.books.is_empty() {
-            for (name, bytes, title, author) in SEED {
-                let _ = store.import_bytes(name, bytes, Some(title), Some(author));
+        // Первый запуск (файла не было и книг на диске нет): импортируем встроенные демо-книги.
+        if !file_existed && parsed.is_none() && store.books.is_empty() {
+            let disk_books = store.recover_books_from_disk();
+            if disk_books == 0 {
+                for (name, bytes, title, author) in SEED {
+                    let _ = store.import_bytes(name, bytes, Some(title), Some(author));
+                }
             }
             store.save();
         }
@@ -193,41 +287,77 @@ impl Store {
         self.dir.join("covers").join(format!("{}.img", id))
     }
 
+    fn no_cover_marker(&self, id: &str) -> PathBuf {
+        self.dir.join("covers").join(format!("{}.none", id))
+    }
+
     fn write_cover(&self, id: &str, cover: Option<&[u8]>) {
+        let _ = fs::create_dir_all(self.dir.join("covers"));
         if let Some(bytes) = cover {
-            if !bytes.is_empty() {
-                let _ = fs::create_dir_all(self.dir.join("covers"));
+            if !bytes.is_empty() && bytes.len() <= MAX_COVER_BYTES {
                 let _ = fs::write(self.cover_path(id), bytes);
+                let _ = fs::remove_file(self.no_cover_marker(id));
+                return;
             }
         }
+        // Помечаем, что у книги нет обложки, чтобы не перепарсивать большой файл при каждом старте.
+        let _ = fs::write(self.no_cover_marker(id), b"");
     }
 
     /// Для книг, добавленных до появления обложек (или без них), извлекает
-    /// обложку из файла книги в covers/<id>.img.
+    /// обложку из файла книги в covers/<id>.img один раз.
     fn ensure_covers(&self) {
         for rec in &self.books {
-            let path = self.cover_path(&rec.id);
-            if path.exists() {
+            if self.cover_path(&rec.id).exists() || self.no_cover_marker(&rec.id).exists() {
+                continue;
+            }
+            if rec.format == "txt" {
+                let _ = fs::write(self.no_cover_marker(&rec.id), b"");
                 continue;
             }
             let Ok(bytes) = self.read_book_bytes(rec) else { continue };
             if let Ok(book) = parse_book(&rec.source_name, &bytes, Some(&rec.title), Some(&rec.author)) {
                 self.write_cover(&rec.id, book.cover.as_deref());
+            } else {
+                let _ = fs::write(self.no_cover_marker(&rec.id), b"");
             }
         }
     }
 
     pub fn read_book_bytes(&self, rec: &BookRecord) -> Result<Vec<u8>, String> {
-        fs::read(self.book_path(rec)).map_err(|e| format!("Не удалось открыть файл книги: {}", e))
+        let path = self.book_path(rec);
+        let meta = fs::metadata(&path).map_err(|e| format!("Не удалось открыть файл книги: {}", e))?;
+        if meta.len() > MAX_BOOK_BYTES {
+            return Err("Файл книги слишком большой (более 80 МБ)".into());
+        }
+        fs::read(&path).map_err(|e| format!("Не удалось открыть файл книги: {}", e))
     }
 
     pub fn book_record(&self, id: &str) -> Option<&BookRecord> {
         self.books.iter().find(|b| b.id == id)
     }
 
+    pub fn has_duplicate(&self, name: &str, size: u64) -> bool {
+        let lower = name.to_lowercase();
+        self.books.iter().any(|b| {
+            let same_name = b.source_name.to_lowercase() == lower;
+            same_name && (size == 0 || b.size == size)
+        })
+    }
+
     pub fn import_path(&mut self, path: &str) -> Result<String, String> {
         let p = Path::new(path);
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+        let meta = fs::metadata(p).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
+        if meta.len() == 0 {
+            return Err(format!("«{}» — пустой файл", name));
+        }
+        if meta.len() > MAX_BOOK_BYTES {
+            return Err(format!("«{}» превышает лимит 80 МБ", name));
+        }
+        if self.has_duplicate(&name, meta.len()) {
+            return Err(format!("«{}» уже есть в библиотеке", name));
+        }
         let bytes = fs::read(p).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
         self.import_bytes(&name, &bytes, None, None)
     }
@@ -262,6 +392,7 @@ impl Store {
             let _ = fs::remove_file(self.book_path(&rec));
         }
         let _ = fs::remove_file(self.cover_path(id));
+        let _ = fs::remove_file(self.no_cover_marker(id));
         self.progress.retain(|(bid, _)| bid != id);
         self.bookmarks.retain(|(bid, _)| bid != id);
         if self.last_book.as_deref() == Some(id) {
@@ -389,8 +520,17 @@ impl Store {
         let _ = fs::create_dir_all(&self.dir);
         let tmp = self.dir.join("library.json.tmp");
         let dst = self.dir.join("library.json");
-        if fs::write(&tmp, root.to_string()).is_ok() {
-            let _ = fs::rename(&tmp, &dst);
+        let bak = self.dir.join("library.json.bak");
+        let serialized = root.to_string();
+        if fs::write(&tmp, &serialized).is_ok() {
+            if dst.exists() {
+                let _ = fs::copy(&dst, &bak);
+            }
+            if fs::rename(&tmp, &dst).is_err() {
+                // Фолбэк для Windows, если антивирус/индексатор держит дескриптор.
+                let _ = fs::write(&dst, &serialized);
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -400,5 +540,47 @@ pub fn display_title(rec: &BookRecord) -> String {
         rec.title.clone()
     } else {
         base_name(&rec.source_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("minireader-test-{}-{}", tag, now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn corrupt_library_json_recovers_from_backup() {
+        let dir = temp_store_dir("bak");
+        {
+            let mut st = Store::open(dir.clone());
+            st.import_bytes("test.txt", "Привет, книга!".as_bytes(), Some("Тест"), Some("Автор"))
+                .unwrap();
+            st.save();
+            // Второе сохранение гарантирует наличие .bak
+            st.save();
+        }
+        fs::write(dir.join("library.json"), "{broken json!!!").unwrap();
+        let recovered = Store::open(dir.clone());
+        assert!(recovered.books.iter().any(|b| b.title == "Тест"));
+        assert!(recovered.recovery_notice.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_library_without_bak_recovers_disk_books() {
+        let dir = temp_store_dir("disk");
+        fs::create_dir_all(dir.join("books")).unwrap();
+        fs::write(dir.join("books").join("mybook.txt"), "Глава 1\nСодержимое книги.".as_bytes()).unwrap();
+        fs::write(dir.join("library.json"), "not-json").unwrap();
+        let recovered = Store::open(dir.clone());
+        assert_eq!(recovered.books.len(), 1);
+        assert_eq!(recovered.books[0].id, "mybook");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,7 +3,7 @@
 // чтобы не тянуть TLS в бинарник. Протокол:
 //   1. release.json — GET /repos/<REPO>/releases/latest
 //   2. активный ассет с именем minireader*.exe → update/minireader.new
-//   3. install(): текущий exe → minireader.old, новый → на место, перезапуск.
+//   3. install(): текущий exe → minireader.old.exe, новый → на место, перезапуск.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,6 +20,7 @@ static FOUND: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 pub struct UpdateInfo {
     pub version: String,
     pub url: String,
+    pub notes: String,
 }
 
 pub fn current_version() -> &'static str {
@@ -51,6 +52,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// Windows PowerShell 5.1 по умолчанию может не включать TLS 1.2.
 const PS_PRELUDE: &str = "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072;";
 
+#[cfg(windows)]
 fn powershell(script: &str) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -60,6 +62,11 @@ fn powershell(script: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn powershell(_script: &str) -> bool {
+    false
 }
 
 fn ps_quote(s: &str) -> String {
@@ -100,7 +107,19 @@ pub fn check() -> Option<UpdateInfo> {
             }
         }
     }
-    Some(UpdateInfo { version: tag.trim_start_matches(['v', 'V']).to_string(), url: url? })
+    let notes = json
+        .str_or("body", "")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(UpdateInfo {
+        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        url: url?,
+        notes,
+    })
 }
 
 /// Скачивает новый exe в update/minireader.new. Возвращает путь к файлу.
@@ -127,6 +146,7 @@ pub fn download(info: &UpdateInfo) -> Option<PathBuf> {
 }
 
 /// Заменяет текущий exe скачанным и запускает новую версию.
+/// Вызывается из фонового потока, чтобы не блокировать окно.
 /// Возвращает true, если можно завершать процесс.
 pub fn install(info: &UpdateInfo) -> bool {
     let Some(new_exe) = download(info) else { return false };

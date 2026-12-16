@@ -6,6 +6,14 @@ use crate::model::{Block, BlockKind, Book, Inline, Style};
 
 pub const FAMILY_SERIF: u8 = 0;
 pub const FAMILY_SANS: u8 = 1;
+pub const FAMILY_LITERATA: u8 = 2;
+pub const FAMILY_GEORGIA: u8 = 3;
+pub const FAMILY_SEGOE: u8 = 4;
+pub const FAMILY_LORA: u8 = 5;
+pub const FAMILY_MERRIWEATHER: u8 = 6;
+pub const FAMILY_PLEX: u8 = 7;
+/// Пользовательские TTF/OTF шрифты из %APPDATA%\MiniReader\fonts\ начинаются с FAMILY_CUSTOM_BASE.
+pub const FAMILY_CUSTOM_BASE: u8 = 16;
 
 pub trait Metrics {
     fn width(&self, text: &str, style: Style, px: i32, family: u8) -> i32;
@@ -638,6 +646,7 @@ mod tests {
                 blocks: vec![Block::new(BlockKind::P, vec![Inline::Text { text: text.into(), style: Style::default() }])],
             }],
             cover: None,
+            notes: Vec::new(),
         }
     }
 
@@ -705,6 +714,7 @@ mod tests {
                 ],
             }],
             cover: None,
+            notes: Vec::new(),
         };
         let doc = layout_book(&book, &params(400), &Fake);
         let l = &doc.lines[0];

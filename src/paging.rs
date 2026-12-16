@@ -84,6 +84,24 @@ pub fn zone_action(x: f64, width: f64, wide: bool) -> ZoneAction {
     }
 }
 
+/// Вариант широких зон касания с настраиваемой шириной правой зоны «Вперёд» (40% / 50% / 60%).
+pub fn zone_action_custom(x: f64, width: f64, wide: bool, right_zone_pct: f64) -> ZoneAction {
+    if !wide || width <= 0.0 {
+        return ZoneAction::None;
+    }
+    let ratio = clamp(x / width, 0.0, 1.0);
+    let right_pct = clamp(right_zone_pct, 0.35, 0.65);
+    let right_start = 1.0 - right_pct;
+    let left_end = (right_start - 0.16).max(0.18).min(0.28);
+    if ratio >= right_start {
+        ZoneAction::Next
+    } else if ratio < left_end {
+        ZoneAction::Prev
+    } else {
+        ZoneAction::Toggle
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

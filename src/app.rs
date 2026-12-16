@@ -1,19 +1,25 @@
 // Состояние приложения и обработка ввода: библиотека, читалка, панели,
-// настройки, закладки, листание с перекрытием и сохранением якоря.
+// настройки, закладки, листание с перекрытием, адаптация сенсор/мышь и горячие клавиши.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::autofmt;
 use crate::formats::parse_book;
-use crate::layout::{layout_book, Anchor, DocLayout, LayoutParams, Metrics, FAMILY_SANS, FAMILY_SERIF};
+use crate::layout::{
+    layout_book, Anchor, DocLayout, LayoutParams, Metrics, FAMILY_CUSTOM_BASE, FAMILY_GEORGIA, FAMILY_LITERATA,
+    FAMILY_LORA, FAMILY_MERRIWEATHER, FAMILY_PLEX, FAMILY_SANS, FAMILY_SEGOE, FAMILY_SERIF,
+};
 use crate::model::{Book, Style};
 use crate::paging::{self, ZoneAction};
 use crate::platform::{self, Event, Image};
 use crate::settings::*;
 use crate::store::*;
 
-pub const TOP_BAR_H: i32 = 56;
-pub const BOTTOM_BAR_H: i32 = 78;
+pub const TOUCH_TOP_BAR_H: i32 = 60;
+pub const TOUCH_BOTTOM_BAR_H: i32 = 84;
+pub const MOUSE_TOP_BAR_H: i32 = 48;
+pub const MOUSE_BOTTOM_BAR_H: i32 = 54;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -33,6 +39,8 @@ pub enum Panel {
 pub enum Confirm {
     DeleteBook(String),
     CloseBook,
+    InstallUpdate,
+    ExitApp,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,11 +60,29 @@ pub enum Action {
     AddBookmark,
     JumpBookmark(usize),
     DeleteBookmark(usize),
-    SetFont(usize),
+    SetFont(String),
     FontDelta(i32),
     LineHeightDelta(i32),
+    LetterSpacingDelta(i32),
     MeasureDelta(i32),
     SetTheme(usize),
+    SetThemeShade(u8),
+    SetLibraryView(usize),
+    SetLibrarySort(usize),
+    FocusLibSearch,
+    ClearLibSearch,
+    ToggleBookSearch,
+    SearchPrev,
+    SearchNext,
+    CloseBookSearch,
+    ToggleFullscreen,
+    ShowFootnote(usize),
+    CloseFootnote,
+    ToggleShowNavButtons,
+    SetRightZone(usize),
+    ToggleTouchScroll,
+    ToggleConfirmExit,
+    ToggleAutoTheme,
     SetOverlap(usize),
     ToggleJustify,
     ToggleHyphens,
@@ -69,12 +95,14 @@ pub enum Action {
     SetInput(usize),
     ToggleUpdates,
     CheckUpdates,
-    InstallUpdate,
+    AskInstallUpdate,
+    DismissUpdateBanner,
 }
 
 pub struct Hit {
     pub rect: (i32, i32, i32, i32),
     pub action: Action,
+    pub radius: i32,
 }
 
 pub struct Reader {
@@ -89,14 +117,14 @@ pub enum ScrollCtx {
     None,
     Library,
     Sheet,
+    Reader,
+    Scrub,
 }
 
 pub struct App {
     pub scale: f32,
-    /// Размер клиентской области в физических пикселях.
     pub phys_w: i32,
     pub phys_h: i32,
-    /// Логические размеры (96 dpi).
     pub win_w: i32,
     pub win_h: i32,
     pub screen: Screen,
@@ -105,7 +133,16 @@ pub struct App {
 
     pub lib_scroll: f64,
     pub lib_max_scroll: f64,
+    pub lib_query: String,
+    pub lib_search_focused: bool,
     pub confirm: Option<Confirm>,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_hits: Vec<usize>,
+    pub search_idx: usize,
+    pub active_footnote: Option<(String, String)>,
+    pub scrub_rect: Option<(i32, i32, i32, i32)>,
+    pub fullscreen: bool,
 
     pub reader: Option<Reader>,
     pub panel: Panel,
@@ -115,7 +152,7 @@ pub struct App {
     pub toast: Option<String>,
     pub toast_timer: bool,
 
-    /// Кэш обложек: id книги → загруженная картинка (None — обложки нет).
+    /// Кэш обложек (даунскейленных до 256×360): id книги → картинка.
     pub covers: HashMap<String, Option<Image>>,
 
     pub need_relayout: bool,
@@ -123,10 +160,17 @@ pub struct App {
 
     /// Курсор мыши в логических координатах (для подсветки наведения).
     pub pointer: Option<(f32, f32)>,
+    /// Текущая точка нажатия (для визуального состояния Pressed).
+    pub pressed: Option<(f32, f32)>,
+    /// Автопереключение в режим мыши при реальном движении мыши на сенсорном устройстве.
+    pub auto_mouse_active: bool,
+
     /// Найденное обновление (если есть).
     pub update: Option<crate::update::UpdateInfo>,
+    pub update_banner_dismissed: bool,
     pub update_manual: bool,
     pub update_checking: bool,
+    pub update_installing: bool,
 
     down: Option<(f32, f32)>,
     drag_ctx: ScrollCtx,
@@ -147,15 +191,10 @@ impl Metrics for GdiMetrics {
     }
 }
 
-pub fn content_rect(win_h: i32, pad_v: f64) -> (i32, i32, i32) {
-    // (top, bottom, height) области чтения.
-    let top = TOP_BAR_H + pad_v.round() as i32;
-    let bottom = win_h - BOTTOM_BAR_H - pad_v.round() as i32;
+pub fn content_rect_with_bars(win_h: i32, pad_v: f64, top_bar: i32, bottom_bar: i32) -> (i32, i32, i32) {
+    let top = top_bar + pad_v.round() as i32;
+    let bottom = win_h - bottom_bar - pad_v.round() as i32;
     (top, bottom, (bottom - top).max(40))
-}
-
-pub fn viewport_height(win_h: i32, pad_v: f64) -> f64 {
-    content_rect(win_h, pad_v).2 as f64
 }
 
 pub fn column_width(win_w: i32, s: &Settings) -> i32 {
@@ -164,8 +203,25 @@ pub fn column_width(win_w: i32, s: &Settings) -> i32 {
         .max(120)
 }
 
-fn family_of(s: &Settings) -> u8 {
-    if s.font == "sans" { FAMILY_SANS } else { FAMILY_SERIF }
+pub fn family_of(s: &Settings) -> u8 {
+    match s.font.as_str() {
+        "serif" => FAMILY_SERIF,
+        "sans" => FAMILY_SANS,
+        "literata" => FAMILY_LITERATA,
+        "georgia" => FAMILY_GEORGIA,
+        "segoe" => FAMILY_SEGOE,
+        "lora" => FAMILY_LORA,
+        "merriweather" => FAMILY_MERRIWEATHER,
+        "plex" => FAMILY_PLEX,
+        other => {
+            if let Some(name) = other.strip_prefix("custom:") {
+                if let Some(idx) = platform::custom_fonts().iter().position(|f| f.eq_ignore_ascii_case(name)) {
+                    return FAMILY_CUSTOM_BASE.saturating_add(idx as u8);
+                }
+            }
+            FAMILY_SERIF
+        }
+    }
 }
 
 impl App {
@@ -181,7 +237,16 @@ impl App {
             hits: Vec::new(),
             lib_scroll: 0.0,
             lib_max_scroll: 0.0,
+            lib_query: String::new(),
+            lib_search_focused: false,
             confirm: None,
+            search_open: false,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_idx: 0,
+            active_footnote: None,
+            scrub_rect: None,
+            fullscreen: false,
             reader: None,
             panel: Panel::None,
             sheet_scroll: 0.0,
@@ -192,9 +257,13 @@ impl App {
             need_relayout: false,
             need_save: false,
             pointer: None,
+            pressed: None,
+            auto_mouse_active: false,
             update: None,
+            update_banner_dismissed: false,
             update_manual: false,
             update_checking: false,
+            update_installing: false,
             down: None,
             drag_ctx: ScrollCtx::None,
             drag_start_scroll: 0.0,
@@ -202,15 +271,46 @@ impl App {
         }
     }
 
-    /// Вызывается из platform::run после загрузки шрифтов и GDI+:
-    /// автоматически открывает последнюю читавшуюся книгу на её странице.
-    /// Режим ввода с учётом настройки и наличия тачскрина.
+    /// Режим ввода: мышь/клавиатура vs сенсор (с опциональным автопереключением по движению мыши).
     pub fn mouse_mode(&self) -> bool {
         match self.store.settings.input.as_str() {
             "touch" => false,
             "mouse" => true,
-            _ => !platform::has_touch(),
+            _ => !platform::has_touch() || self.auto_mouse_active,
         }
+    }
+
+    /// Активная тема с учётом настройки «Тема по системе Windows».
+    pub fn effective_theme(&self) -> &str {
+        if self.store.settings.auto_theme && platform::system_prefers_dark() {
+            if self.store.settings.theme == "oled" {
+                "oled"
+            } else {
+                "night"
+            }
+        } else {
+            &self.store.settings.theme
+        }
+    }
+
+    pub fn top_bar_h(&self) -> i32 {
+        if self.mouse_mode() { MOUSE_TOP_BAR_H } else { TOUCH_TOP_BAR_H }
+    }
+
+    pub fn bottom_bar_h(&self) -> i32 {
+        if !self.store.settings.show_nav_buttons {
+            26
+        } else if self.mouse_mode() {
+            MOUSE_BOTTOM_BAR_H
+        } else {
+            TOUCH_BOTTOM_BAR_H
+        }
+    }
+
+    pub fn reader_content_rect(&self) -> (i32, i32, i32) {
+        let show_top = self.store.settings.panels || self.store.settings.zones == "buttons" || self.mouse_mode();
+        let top_h = if show_top { self.top_bar_h() } else { 12 };
+        content_rect_with_bars(self.win_h, self.store.settings.pad_v, top_h, self.bottom_bar_h())
     }
 
     fn spawn_update_check(&mut self, manual: bool) {
@@ -229,8 +329,24 @@ impl App {
         });
     }
 
+    fn spawn_update_install(&mut self, info: crate::update::UpdateInfo) {
+        if self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.store.save();
+        self.set_toast(&format!("Скачиваю версию {}…", info.version));
+        std::thread::spawn(move || {
+            let ok = crate::update::install(&info);
+            platform::post_update_installed(ok);
+        });
+    }
+
     pub fn startup(&mut self) {
         crate::update::cleanup_old();
+        if let Some(notice) = self.store.recovery_notice.take() {
+            self.set_toast(&notice);
+        }
         if self.store.settings.updates {
             self.spawn_update_check(false);
         }
@@ -255,7 +371,7 @@ impl App {
         if self.toast_timer {
             platform::kill_timer();
         }
-        platform::set_timer(2600);
+        platform::set_timer(2800);
         self.toast_timer = true;
     }
 
@@ -274,7 +390,7 @@ impl App {
     pub fn max_scroll_reader(&self) -> f64 {
         match &self.reader {
             Some(r) => {
-                let (_, _, ch) = content_rect(self.win_h, self.store.settings.pad_v);
+                let (_, _, ch) = self.reader_content_rect();
                 paging::max_scroll(r.layout.height as f64, ch as f64)
             }
             None => 0.0,
@@ -294,6 +410,7 @@ impl App {
     }
 
     pub fn relayout(&mut self) {
+        platform::set_measure_letter_spacing(self.store.settings.letter_spacing.round() as i32);
         let params = self.layout_params();
         if let Some(r) = &mut self.reader {
             let anchor = r.layout.anchor_at(r.scroll);
@@ -302,13 +419,15 @@ impl App {
             r.layout = doc;
         }
         self.clamp_scroll();
+        if self.reader.is_some() {
+            self.persist_progress();
+        }
     }
 
     pub fn persist_progress(&mut self) {
-        let pad_v = self.store.settings.pad_v;
         let overlap = self.store.settings.overlap;
+        let (_, _, ch) = self.reader_content_rect();
         let Some((book_id, anchor, percent, page, pages)) = self.reader.as_ref().map(|r| {
-            let (_, _, ch) = content_rect(self.win_h, pad_v);
             let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, overlap);
             (r.book_id.clone(), r.layout.anchor_at(r.scroll), info.percent, info.page, info.pages)
         }) else {
@@ -336,6 +455,21 @@ impl App {
         }
     }
 
+    fn update_hover_cursor(&self) {
+        if !self.mouse_mode() {
+            platform::set_hover_hand(false);
+            return;
+        }
+        let over_hit = self.pointer.map_or(false, |(px, py)| {
+            let (ix, iy) = (px.round() as i32, py.round() as i32);
+            self.hits.iter().rev().any(|h| {
+                let (x, y, w, hh) = h.rect;
+                ix >= x && ix < x + w && iy >= y && iy < y + hh
+            })
+        });
+        platform::set_hover_hand(over_hit);
+    }
+
     pub fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Resize(pw, ph) => {
@@ -351,16 +485,11 @@ impl App {
             }
             Event::DpiChanged(dpi, rect) => {
                 let new_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-                // Предложенный системой прямоугольник не применяем: при создании
-                // окна Windows присылает WM_DPICHANGED с раздутым rect, и окно
-                // вылезает за экран. Физический размер окна остаётся как есть.
                 let _ = rect;
                 if (new_scale - self.scale).abs() > 0.001 {
                     self.scale = new_scale;
                     self.need_relayout = true;
                 }
-                // Пересчитываем логический размер из физических габаритов окна
-                // всегда: phys_w/phys_h могли обновиться раньше, чем scale.
                 let w = (self.phys_w as f32 / self.scale).round() as i32;
                 let h = (self.phys_h as f32 / self.scale).round() as i32;
                 if w > 0 && h > 0 && (w != self.win_w || h != self.win_h) {
@@ -369,19 +498,55 @@ impl App {
                     self.need_relayout = true;
                 }
             }
-            Event::PointerDown(x, y) => {
-                self.pointer = Some((x / self.scale, y / self.scale));
-                self.pointer_down(x / self.scale, y / self.scale);
+            Event::PointerDown(x, y, from_touch) => {
+                if self.store.settings.input == "auto" {
+                    let prev_mouse = self.mouse_mode();
+                    self.auto_mouse_active = !from_touch && !platform::has_touch();
+                    if from_touch {
+                        self.auto_mouse_active = false;
+                    }
+                    if prev_mouse != self.mouse_mode() && self.reader.is_some() {
+                        self.need_relayout = true;
+                    }
+                }
+                let lx = x / self.scale;
+                let ly = y / self.scale;
+                self.pointer = if from_touch { None } else { Some((lx, ly)) };
+                self.pressed = Some((lx, ly));
+                self.pointer_down(lx, ly);
             }
             Event::PointerMove(x, y) => {
-                self.pointer = Some((x / self.scale, y / self.scale));
-                self.pointer_move(x / self.scale, y / self.scale);
+                let lx = x / self.scale;
+                let ly = y / self.scale;
+                self.pointer = Some((lx, ly));
+                self.pointer_move(lx, ly);
             }
-            Event::Hover(x, y) => self.pointer = Some((x / self.scale, y / self.scale)),
-            Event::PointerUp(x, y) => self.pointer_up(x / self.scale, y / self.scale),
-            Event::PointerLeave => self.pointer = None,
+            Event::Hover(x, y, from_touch) => {
+                if self.store.settings.input == "auto" && !from_touch && !self.auto_mouse_active {
+                    let prev_mouse = self.mouse_mode();
+                    self.auto_mouse_active = true;
+                    if prev_mouse != self.mouse_mode() && self.reader.is_some() {
+                        self.need_relayout = true;
+                    }
+                }
+                if !from_touch {
+                    self.pointer = Some((x / self.scale, y / self.scale));
+                }
+                self.update_hover_cursor();
+            }
+            Event::PointerUp(x, y) => {
+                self.pressed = None;
+                self.pointer_up(x / self.scale, y / self.scale);
+                self.update_hover_cursor();
+            }
+            Event::PointerLeave => {
+                self.pointer = None;
+                self.pressed = None;
+                platform::set_hover_hand(false);
+            }
             Event::Wheel(delta) => self.on_wheel(delta as f64 / 120.0),
             Event::Key(vk) => self.on_key(vk),
+            Event::Char(ch) => self.on_char(ch),
             Event::DropFiles(paths) => {
                 if self.confirm.is_none() && self.screen == Screen::Library {
                     self.import_paths(paths);
@@ -394,12 +559,31 @@ impl App {
             Event::UpdateFound(_) => {
                 self.update_checking = false;
                 if let Some(info) = crate::update::take_found() {
+                    self.update_banner_dismissed = false;
                     self.set_toast(&format!("Доступно обновление {}", info.version));
                     self.update = Some(info);
                 } else if self.update_manual {
                     self.set_toast("У вас последняя версия");
                 }
                 self.update_manual = false;
+            }
+            Event::UpdateInstalled(ok) => {
+                self.update_installing = false;
+                if ok {
+                    platform::quit_app();
+                } else {
+                    self.set_toast("Не удалось скачать обновление — проверьте сеть");
+                }
+            }
+            Event::CloseRequested => {
+                if self.store.settings.confirm_exit {
+                    if !matches!(self.confirm, Some(Confirm::ExitApp)) {
+                        self.confirm = Some(Confirm::ExitApp);
+                    }
+                } else {
+                    self.store.save();
+                    platform::close_window();
+                }
             }
         }
     }
@@ -415,6 +599,22 @@ impl App {
         } else if self.panel != Panel::None {
             self.drag_ctx = ScrollCtx::Sheet;
             self.drag_start_scroll = self.sheet_scroll;
+        } else if self.hit_scrub(x, y) {
+            self.drag_ctx = ScrollCtx::Scrub;
+            self.scrub_to_x(x);
+        } else if self.store.settings.touch_scroll {
+            let (ctop, cbottom, _) = self.reader_content_rect();
+            let iy = y.round() as i32;
+            if iy >= ctop && iy < cbottom {
+                if let Some(r) = &self.reader {
+                    self.drag_ctx = ScrollCtx::Reader;
+                    self.drag_start_scroll = r.scroll;
+                } else {
+                    self.drag_ctx = ScrollCtx::None;
+                }
+            } else {
+                self.drag_ctx = ScrollCtx::None;
+            }
         } else {
             self.drag_ctx = ScrollCtx::None;
         }
@@ -425,6 +625,7 @@ impl App {
         let dist = ((x - dx).powi(2) + (y - dy).powi(2)).sqrt();
         if dist > 8.0 {
             self.dragging = true;
+            self.pressed = None;
         }
         if self.dragging {
             let delta = (y - dy) as f64;
@@ -435,6 +636,15 @@ impl App {
                 ScrollCtx::Sheet => {
                     self.sheet_scroll = (self.drag_start_scroll - delta).clamp(0.0, self.sheet_max_scroll);
                 }
+                ScrollCtx::Reader => {
+                    if let Some(r) = &mut self.reader {
+                        r.scroll = self.drag_start_scroll - delta;
+                    }
+                    self.clamp_scroll();
+                }
+                ScrollCtx::Scrub => {
+                    self.scrub_to_x(x);
+                }
                 ScrollCtx::None => {}
             }
         }
@@ -442,10 +652,14 @@ impl App {
 
     fn pointer_up(&mut self, x: f32, y: f32) {
         let was_drag = self.dragging;
+        let drag_ctx = self.drag_ctx;
         self.down = None;
         self.dragging = false;
         self.drag_ctx = ScrollCtx::None;
-        if was_drag {
+        if was_drag || matches!(drag_ctx, ScrollCtx::Scrub) {
+            if matches!(drag_ctx, ScrollCtx::Reader | ScrollCtx::Scrub) {
+                self.persist_progress();
+            }
             return;
         }
         let (ix, iy) = (x.round() as i32, y.round() as i32);
@@ -457,13 +671,26 @@ impl App {
                 return;
             }
         }
-        // Клик мимо элементов: в читалке с широкими зонами — зоны касания.
+        // Клик вне всплывающей сноски закрывает её без листания.
+        if self.screen == Screen::Reader && self.active_footnote.is_some() && self.confirm.is_none() {
+            self.active_footnote = None;
+            return;
+        }
+        // Клик мимо поля поиска в библиотеке снимает фокус ввода.
+        if self.screen == Screen::Library && self.lib_search_focused {
+            self.lib_search_focused = false;
+        }
+        // Клик вне шторки закрывает открытую панель.
+        if self.screen == Screen::Reader && self.panel != Panel::None && self.confirm.is_none() {
+            self.panel = Panel::None;
+            return;
+        }
+        // Клик мимо кнопок в читалке с широкими зонами — зоны касания по всей области чтения.
         if self.screen == Screen::Reader && self.panel == Panel::None && self.confirm.is_none() {
             if self.store.settings.zones == "wide" {
-                let (_, _, ch) = content_rect(self.win_h, self.store.settings.pad_v);
-                let top = TOP_BAR_H;
-                if iy >= top && iy < top + ch {
-                    let act = paging::zone_action(ix as f64, self.win_w as f64, true);
+                let (ctop, cbottom, _) = self.reader_content_rect();
+                if iy >= ctop && iy < cbottom {
+                    let act = paging::zone_action_custom(ix as f64, self.win_w as f64, true, self.store.settings.right_zone_pct);
                     match act {
                         ZoneAction::Prev => self.turn(-1),
                         ZoneAction::Next => self.turn(1),
@@ -485,7 +712,7 @@ impl App {
             }
             Screen::Reader => {
                 if self.panel != Panel::None {
-                    self.sheet_scroll = (self.sheet_scroll - notches * 70.0).clamp(0.0, self.sheet_max_scroll);
+                    self.sheet_scroll = (self.sheet_scroll - notches * 72.0).clamp(0.0, self.sheet_max_scroll);
                 } else {
                     let s = &self.store.settings;
                     let line = s.font_size * s.line_height;
@@ -500,39 +727,157 @@ impl App {
     }
 
     fn on_key(&mut self, vk: u32) {
+        const VK_BACK: u32 = 0x08;
+        const VK_RETURN: u32 = 0x0D;
+        const VK_ESCAPE: u32 = 0x1B;
+        const VK_SPACE: u32 = 0x20;
+        const VK_PRIOR: u32 = 0x21;
+        const VK_NEXT: u32 = 0x22;
+        const VK_END: u32 = 0x23;
+        const VK_HOME: u32 = 0x24;
         const VK_LEFT: u32 = 0x25;
         const VK_UP: u32 = 0x26;
         const VK_RIGHT: u32 = 0x27;
         const VK_DOWN: u32 = 0x28;
-        const VK_PRIOR: u32 = 0x21;
-        const VK_NEXT: u32 = 0x22;
-        const VK_HOME: u32 = 0x24;
-        const VK_END: u32 = 0x23;
-        const VK_ESCAPE: u32 = 0x1B;
-        const VK_SPACE: u32 = 0x20;
         const VK_ADD: u32 = 0x6B;
-        const VK_OEM_PLUS: u32 = 0xBB;
         const VK_SUBTRACT: u32 = 0x6D;
+        const VK_OEM_PLUS: u32 = 0xBB;
         const VK_OEM_MINUS: u32 = 0xBD;
+        const VK_B: u32 = 0x42;
+        const VK_F: u32 = 0x46;
+        const VK_M: u32 = 0x4D;
+        const VK_O: u32 = 0x4F;
+        const VK_S: u32 = 0x53;
+        const VK_T: u32 = 0x54;
+        const VK_F11: u32 = 0x7A;
+
+        if vk == VK_F11 {
+            self.do_action(Action::ToggleFullscreen);
+            return;
+        }
+
+        // Ctrl+F — поиск по книге (в читалке) или фокус поиска по библиотеке.
+        if vk == VK_F && platform::is_ctrl_down() && self.confirm.is_none() {
+            if self.screen == Screen::Reader {
+                self.do_action(Action::ToggleBookSearch);
+            } else {
+                self.lib_search_focused = true;
+            }
+            return;
+        }
+
+        // 1. Модальный диалог подтверждения перехватывает весь ввод с клавиатуры.
+        if self.confirm.is_some() {
+            match vk {
+                VK_ESCAPE => self.do_action(Action::ConfirmNo),
+                VK_RETURN => self.do_action(Action::ConfirmYes),
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Открытая шторка: изолируем фокус, не листаем книгу на фоне.
+        if self.screen == Screen::Reader && self.panel != Panel::None {
+            match vk {
+                VK_ESCAPE => self.do_action(Action::ClosePanel),
+                VK_UP => self.on_wheel(1.2),
+                VK_DOWN => self.on_wheel(-1.2),
+                VK_PRIOR => self.on_wheel(4.5),
+                VK_NEXT => self.on_wheel(-4.5),
+                VK_HOME => self.sheet_scroll = 0.0,
+                VK_END => self.sheet_scroll = self.sheet_max_scroll,
+                VK_T => self.do_action(Action::OpenPanel(Panel::Toc)),
+                VK_B => self.do_action(Action::OpenPanel(Panel::Bookmarks)),
+                VK_S => self.do_action(Action::OpenPanel(Panel::Settings)),
+                _ => {}
+            }
+            return;
+        }
+
+        // 2б. Открытая сноска: Esc закрывает её.
+        if self.screen == Screen::Reader && self.active_footnote.is_some() {
+            if vk == VK_ESCAPE {
+                self.active_footnote = None;
+            }
+            return;
+        }
+
+        // 2в. Панель поиска внутри книги.
+        if self.screen == Screen::Reader && self.search_open {
+            match vk {
+                VK_ESCAPE => self.do_action(Action::CloseBookSearch),
+                VK_BACK => {
+                    self.search_query.pop();
+                    self.run_book_search();
+                }
+                VK_RETURN => {
+                    if platform::is_shift_down() {
+                        self.do_action(Action::SearchPrev);
+                    } else {
+                        self.do_action(Action::SearchNext);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 3. Экран библиотеки.
+        if self.screen == Screen::Library {
+            if self.lib_search_focused {
+                match vk {
+                    VK_ESCAPE => {
+                        self.lib_query.clear();
+                        self.lib_search_focused = false;
+                        self.lib_scroll = 0.0;
+                    }
+                    VK_BACK => {
+                        self.lib_query.pop();
+                        self.lib_scroll = 0.0;
+                    }
+                    VK_RETURN => {
+                        self.lib_search_focused = false;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match vk {
+                VK_UP => self.on_wheel(1.5),
+                VK_DOWN => self.on_wheel(-1.5),
+                VK_PRIOR => self.on_wheel(5.0),
+                VK_NEXT => self.on_wheel(-5.0),
+                VK_HOME => self.lib_scroll = 0.0,
+                VK_END => self.lib_scroll = self.lib_max_scroll,
+                VK_O => self.do_action(Action::AddBook),
+                VK_RETURN => {
+                    if !self.store.books.is_empty() {
+                        let idx = self
+                            .store
+                            .last_book
+                            .as_ref()
+                            .and_then(|id| self.store.books.iter().position(|b| &b.id == id))
+                            .unwrap_or(0);
+                        self.open_book(idx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 4. Экран чтения.
         match vk {
             VK_ESCAPE => {
-                if self.confirm.is_some() {
-                    self.do_action(Action::ConfirmNo);
-                } else if self.panel != Panel::None {
-                    self.do_action(Action::ClosePanel);
+                if self.fullscreen {
+                    self.do_action(Action::ToggleFullscreen);
+                } else {
+                    self.do_action(Action::BackToLibrary);
                 }
             }
-            _ if self.confirm.is_some() => {}
-            VK_LEFT | VK_PRIOR => {
-                if self.screen == Screen::Reader {
-                    self.turn(-1);
-                }
-            }
-            VK_RIGHT | VK_NEXT | VK_SPACE => {
-                if self.screen == Screen::Reader {
-                    self.turn(1);
-                }
-            }
+            VK_BACK => self.do_action(Action::BackToLibrary),
+            VK_LEFT | VK_PRIOR => self.turn(-1),
+            VK_RIGHT | VK_NEXT | VK_SPACE => self.turn(1),
             VK_UP => self.on_wheel(1.0),
             VK_DOWN => self.on_wheel(-1.0),
             VK_HOME => {
@@ -550,39 +895,53 @@ impl App {
             }
             VK_ADD | VK_OEM_PLUS => self.do_action(Action::FontDelta(1)),
             VK_SUBTRACT | VK_OEM_MINUS => self.do_action(Action::FontDelta(-1)),
+            VK_T => self.do_action(Action::OpenPanel(Panel::Toc)),
+            VK_B => self.do_action(Action::OpenPanel(Panel::Bookmarks)),
+            VK_S => self.do_action(Action::OpenPanel(Panel::Settings)),
+            VK_M => self.do_action(Action::AddBookmark),
+            VK_F => self.do_action(Action::TogglePanels),
             _ => {}
         }
     }
 
     fn turn(&mut self, dir: i32) {
-        let pad_v = self.store.settings.pad_v;
         let overlap = self.store.settings.overlap;
+        let (_, _, ch) = self.reader_content_rect();
         let Some(r) = &mut self.reader else { return };
-        let (_, _, ch) = content_rect(self.win_h, pad_v);
         let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, overlap);
-        r.scroll = if dir > 0 {
+        let next = if dir > 0 {
+            if info.at_end {
+                return;
+            }
             paging::next_target(r.scroll, info.step, info.max)
         } else {
+            if info.at_start {
+                return;
+            }
             paging::prev_target(r.scroll, info.step)
         };
-        self.persist_progress();
+        if (next - r.scroll).abs() > 0.1 {
+            r.scroll = next;
+            self.persist_progress();
+        }
     }
 
     fn import_paths(&mut self, paths: Vec<String>) {
         let mut added = 0usize;
         let mut last_err: Option<String> = None;
         for path in paths {
-            let name = std::path::Path::new(&path)
+            let p = Path::new(&path);
+            let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.clone());
-            let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
             if !matches!(ext.as_str(), "fb2" | "epub" | "txt" | "text") {
                 last_err = Some(format!("«{}»: поддерживаются только FB2, EPUB и TXT", name));
-                continue;
-            }
-            if self.store.books.iter().any(|b| b.source_name == name) {
-                last_err = Some(format!("«{}» уже есть в библиотеке", name));
                 continue;
             }
             match self.store.import_path(&path) {
@@ -597,7 +956,6 @@ impl App {
         }
     }
 
-    /// Перечитывает файл книги и перевёрстывает её, сохраняя позицию.
     fn reload_book(&mut self) {
         let Some(r) = &self.reader else { return };
         let Some(rec) = self.store.book_record(&r.book_id).cloned() else { return };
@@ -619,6 +977,7 @@ impl App {
             autofmt::format_book(&mut book);
         }
         let anchor = r.layout.anchor_at(r.scroll);
+        platform::set_measure_letter_spacing(self.store.settings.letter_spacing.round() as i32);
         let params = self.layout_params();
         let doc = layout_book(&book, &params, &GdiMetrics);
         let scroll = doc.scroll_for_anchor(&anchor);
@@ -628,6 +987,7 @@ impl App {
             r.scroll = scroll;
         }
         self.clamp_scroll();
+        self.persist_progress();
     }
 
     pub fn open_book(&mut self, idx: usize) {
@@ -649,18 +1009,27 @@ impl App {
         if self.store.settings.autoformat {
             autofmt::format_book(&mut book);
         }
+        platform::set_measure_letter_spacing(self.store.settings.letter_spacing.round() as i32);
         let params = self.layout_params();
         let doc = layout_book(&book, &params, &GdiMetrics);
         let anchor = self.store.progress_of(&rec.id).map(|p| p.anchor).unwrap_or_default();
         let scroll = doc.scroll_for_anchor(&anchor);
         self.store.set_last_book(Some(&rec.id));
         self.need_save = true;
+        // Освобождаем кэш обложек при входе в чтение, чтобы удерживать память в ~20–35 МБ.
+        self.covers.clear();
         self.reader = Some(Reader { book_id: rec.id, book, layout: doc, scroll });
         self.screen = Screen::Reader;
         self.panel = Panel::None;
         self.sheet_scroll = 0.0;
         self.toast = None;
         self.confirm = None;
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.search_idx = 0;
+        self.active_footnote = None;
+        self.scrub_rect = None;
         self.clamp_scroll();
         self.persist_progress();
     }
@@ -672,13 +1041,106 @@ impl App {
         self.screen = Screen::Library;
         self.sheet_scroll = 0.0;
         self.toast = None;
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.active_footnote = None;
+        self.scrub_rect = None;
+    }
+
+    fn on_char(&mut self, ch: char) {
+        if self.confirm.is_some() || ch.is_control() {
+            return;
+        }
+        if self.screen == Screen::Library && self.lib_search_focused {
+            if self.lib_query.chars().count() < 64 {
+                self.lib_query.push(ch);
+                self.lib_scroll = 0.0;
+            }
+            return;
+        }
+        if self.screen == Screen::Reader && self.search_open {
+            if self.search_query.chars().count() < 64 {
+                self.search_query.push(ch);
+                self.run_book_search();
+            }
+        }
+    }
+
+    fn hit_scrub(&self, x: f32, y: f32) -> bool {
+        let Some((rx, ry, rw, rh)) = self.scrub_rect else { return false };
+        let (ix, iy) = (x.round() as i32, y.round() as i32);
+        ix >= rx - 6 && ix <= rx + rw + 6 && iy >= ry - 10 && iy <= ry + rh + 10
+    }
+
+    fn scrub_to_x(&mut self, x: f32) {
+        let Some((rx, _, rw, _)) = self.scrub_rect else { return };
+        if rw <= 0 {
+            return;
+        }
+        let ratio = ((x - rx as f32) / rw as f32).clamp(0.0, 1.0) as f64;
+        let max = self.max_scroll_reader();
+        if let Some(r) = &mut self.reader {
+            r.scroll = ratio * max;
+        }
+        self.clamp_scroll();
+    }
+
+    /// Оценка оставшихся минут чтения по количеству оставшихся символов (~1100 симв/мин).
+    pub fn remaining_minutes(&self) -> Option<i32> {
+        let r = self.reader.as_ref()?;
+        let start = r.layout.top_line_index(r.scroll);
+        let rem_chars: usize = r.layout.lines[start.min(r.layout.lines.len())..]
+            .iter()
+            .map(|l| l.words.iter().map(|w| w.text.chars().count() + 1).sum::<usize>())
+            .sum();
+        if rem_chars < 120 {
+            return None;
+        }
+        Some(((rem_chars as f64 / 1100.0).round() as i32).max(1))
+    }
+
+    fn run_book_search(&mut self) {
+        self.search_hits.clear();
+        self.search_idx = 0;
+        let q = self.search_query.trim().to_lowercase();
+        if q.chars().count() < 2 {
+            return;
+        }
+        if let Some(r) = &self.reader {
+            for (li, _) in r.layout.lines.iter().enumerate() {
+                let lt = r.layout.line_text(li).to_lowercase();
+                if lt.contains(&q) {
+                    self.search_hits.push(li);
+                }
+            }
+        }
+        if !self.search_hits.is_empty() {
+            self.jump_search_hit(0);
+        }
+    }
+
+    fn jump_search_hit(&mut self, idx: usize) {
+        if self.search_hits.is_empty() {
+            return;
+        }
+        let len = self.search_hits.len();
+        self.search_idx = idx % len;
+        let line_idx = self.search_hits[self.search_idx];
+        if let Some(r) = &mut self.reader {
+            if let Some(line) = r.layout.lines.get(line_idx) {
+                r.scroll = (line.y - 48).max(0) as f64;
+            }
+        }
+        self.clamp_scroll();
+        self.persist_progress();
     }
 
     fn add_bookmark(&mut self) {
+        let (_, _, ch) = self.reader_content_rect();
         let Some(r) = &self.reader else { return };
         let idx = r.layout.top_line_index(r.scroll);
         let anchor = r.layout.anchor_at(r.scroll);
-        let (_, _, ch) = content_rect(self.win_h, self.store.settings.pad_v);
         let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, self.store.settings.overlap);
         let mut quote = r.layout.line_text(idx);
         if quote.chars().count() > 110 {
@@ -729,10 +1191,20 @@ impl App {
                         self.store.close_book(&id);
                     }
                     self.reader = None;
+                    self.covers.clear();
                     self.panel = Panel::None;
                     self.screen = Screen::Library;
                     self.sheet_scroll = 0.0;
                     self.set_toast("Книга закрыта, страница сброшена");
+                }
+                Some(Confirm::InstallUpdate) => {
+                    if let Some(info) = self.update.clone() {
+                        self.spawn_update_install(info);
+                    }
+                }
+                Some(Confirm::ExitApp) => {
+                    self.store.save();
+                    platform::close_window();
                 }
                 None => {}
             },
@@ -770,12 +1242,10 @@ impl App {
                     self.store.remove_bookmark(&id, &mid);
                 }
             }
-            Action::SetFont(i) => {
-                if let Some((id, _)) = FONTS.get(i) {
-                    self.store.settings.font = id.to_string();
-                    self.need_relayout = true;
-                    self.need_save = true;
-                }
+            Action::SetFont(id) => {
+                self.store.settings.font = id;
+                self.need_relayout = true;
+                self.need_save = true;
             }
             Action::FontDelta(d) => {
                 let s = &mut self.store.settings;
@@ -790,6 +1260,13 @@ impl App {
                 self.need_relayout = true;
                 self.need_save = true;
             }
+            Action::LetterSpacingDelta(d) => {
+                let s = &mut self.store.settings;
+                let v = ((s.letter_spacing + d as f64 * 0.5) * 10.0).round() / 10.0;
+                s.letter_spacing = v.clamp(LETTER_SPACING_RANGE.0, LETTER_SPACING_RANGE.1);
+                self.need_relayout = true;
+                self.need_save = true;
+            }
             Action::MeasureDelta(d) => {
                 let s = &mut self.store.settings;
                 s.measure = (s.measure + d as f64).round().clamp(MEASURE_RANGE.0, MEASURE_RANGE.1);
@@ -799,8 +1276,98 @@ impl App {
             Action::SetTheme(i) => {
                 if let Some((id, _, _)) = THEMES.get(i) {
                     self.store.settings.theme = id.to_string();
+                    self.store.settings.theme_shade = 0;
+                    self.store.settings.auto_theme = false;
                     self.need_save = true;
                 }
+            }
+            Action::SetThemeShade(sh) => {
+                self.store.settings.theme_shade = sh.min(THEME_SHADE_COUNT - 1);
+                self.need_save = true;
+            }
+            Action::SetLibraryView(i) => {
+                if let Some((id, _)) = LIBRARY_VIEWS.get(i) {
+                    self.store.settings.library_view = id.to_string();
+                    self.lib_scroll = 0.0;
+                    self.need_save = true;
+                }
+            }
+            Action::SetLibrarySort(i) => {
+                if let Some((id, _)) = LIBRARY_SORTS.get(i) {
+                    self.store.settings.library_sort = id.to_string();
+                    self.lib_scroll = 0.0;
+                    self.need_save = true;
+                }
+            }
+            Action::FocusLibSearch => {
+                self.lib_search_focused = true;
+            }
+            Action::ClearLibSearch => {
+                self.lib_query.clear();
+                self.lib_search_focused = false;
+                self.lib_scroll = 0.0;
+            }
+            Action::ToggleBookSearch => {
+                self.search_open = !self.search_open;
+                if self.search_open {
+                    self.panel = Panel::None;
+                    self.active_footnote = None;
+                } else {
+                    self.search_query.clear();
+                    self.search_hits.clear();
+                }
+            }
+            Action::SearchPrev => {
+                if !self.search_hits.is_empty() {
+                    let next = if self.search_idx == 0 { self.search_hits.len() - 1 } else { self.search_idx - 1 };
+                    self.jump_search_hit(next);
+                }
+            }
+            Action::SearchNext => {
+                if !self.search_hits.is_empty() {
+                    self.jump_search_hit(self.search_idx + 1);
+                }
+            }
+            Action::CloseBookSearch => {
+                self.search_open = false;
+                self.search_query.clear();
+                self.search_hits.clear();
+            }
+            Action::ToggleFullscreen => {
+                self.fullscreen = platform::toggle_fullscreen();
+            }
+            Action::ShowFootnote(idx) => {
+                if let Some(r) = &self.reader {
+                    if let Some((key, body)) = r.book.notes.get(idx) {
+                        self.active_footnote = Some((key.clone(), body.clone()));
+                    }
+                }
+            }
+            Action::CloseFootnote => {
+                self.active_footnote = None;
+            }
+            Action::ToggleShowNavButtons => {
+                self.store.settings.show_nav_buttons = !self.store.settings.show_nav_buttons;
+                self.need_relayout = true;
+                self.need_save = true;
+            }
+            Action::SetRightZone(i) => {
+                if let Some(pct) = RIGHT_ZONES.get(i) {
+                    self.store.settings.right_zone_pct = *pct;
+                    self.need_save = true;
+                }
+            }
+            Action::ToggleTouchScroll => {
+                self.store.settings.touch_scroll = !self.store.settings.touch_scroll;
+                self.need_save = true;
+            }
+            Action::ToggleConfirmExit => {
+                self.store.settings.confirm_exit = !self.store.settings.confirm_exit;
+                self.need_save = true;
+            }
+            Action::ToggleAutoTheme => {
+                self.store.settings.auto_theme = !self.store.settings.auto_theme;
+                self.need_save = true;
             }
             Action::SetOverlap(i) => {
                 if let Some(o) = OVERLAPS.get(i) {
@@ -851,6 +1418,8 @@ impl App {
             Action::SetInput(i) => {
                 if let Some((id, _)) = INPUTS.get(i) {
                     self.store.settings.input = id.to_string();
+                    self.auto_mouse_active = *id == "mouse";
+                    self.need_relayout = true;
                     self.need_save = true;
                 }
             }
@@ -869,16 +1438,13 @@ impl App {
                     self.set_toast("Проверяю обновления…");
                 }
             }
-            Action::InstallUpdate => {
-                if let Some(info) = self.update.clone() {
-                    self.store.save();
-                    self.set_toast(&format!("Устанавливаю {}…", info.version));
-                    if crate::update::install(&info) {
-                        platform::quit_app();
-                    } else {
-                        self.set_toast("Не удалось установить обновление");
-                    }
+            Action::AskInstallUpdate => {
+                if self.update.is_some() && !self.update_installing {
+                    self.confirm = Some(Confirm::InstallUpdate);
                 }
+            }
+            Action::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
             }
         }
         if self.reader.is_some() {

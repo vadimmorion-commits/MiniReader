@@ -233,6 +233,7 @@ mod tests {
             format: "txt".into(),
             chapters: vec![Chapter { title: "Глава".into(), blocks }],
             cover: None,
+            notes: Vec::new(),
         }
     }
 

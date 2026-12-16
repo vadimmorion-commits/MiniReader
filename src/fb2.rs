@@ -142,7 +142,37 @@ pub fn parse_fb2(bytes: &[u8], fallback_title: Option<&str>) -> Result<Book, Str
     }
 
     let mut chapters: Vec<Chapter> = Vec::new();
+    let mut notes: Vec<(String, String)> = Vec::new();
     for body in child_elements(fb, "body") {
+        if body.attr("name").map(|n| n.eq_ignore_ascii_case("notes")).unwrap_or(false) {
+            for section in child_elements(body, "section") {
+                let id = section.attr("id").unwrap_or("").trim().to_string();
+                let mut nblocks: Vec<Block> = Vec::new();
+                blocks_from_section(section, 1, &mut nblocks, &images);
+                let mut parts: Vec<String> = Vec::new();
+                for blk in &nblocks {
+                    if !blk.kind.is_heading() {
+                        let t = blk.text();
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    for blk in &nblocks {
+                        let t = blk.text();
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    let key = if id.is_empty() { (notes.len() + 1).to_string() } else { id };
+                    notes.push((key, parts.join(" ")));
+                }
+            }
+            continue;
+        }
         let body_title_node = child_elements(body, "title").into_iter().next();
         let body_title = body_title_node.map(title_text).unwrap_or_default();
         let sections = child_elements(body, "section");
@@ -199,6 +229,7 @@ pub fn parse_fb2(bytes: &[u8], fallback_title: Option<&str>) -> Result<Book, Str
         format: "fb2".to_string(),
         chapters,
         cover,
+        notes,
     })
 }
 

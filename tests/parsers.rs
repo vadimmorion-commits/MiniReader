@@ -330,7 +330,10 @@ fn fb2_synthetic() {
     assert_eq!(book.author.as_deref(), Some("Иван Тестов"));
     assert_eq!(book.language, "ru");
     assert_eq!(book.format, "fb2");
-    assert_eq!(book.chapters.len(), 2);
+    assert_eq!(book.chapters.len(), 1);
+    assert_eq!(book.notes.len(), 1);
+    assert_eq!(book.notes[0].0, "n1");
+    assert!(book.notes[0].1.contains("Текст примечания."));
 
     let chapter = &book.chapters[0];
     assert_eq!(chapter.title, "Глава первая");
@@ -355,12 +358,8 @@ fn fb2_synthetic() {
         .unwrap();
     assert_eq!(src.text(), "Некий автор");
 
-    let notes = &book.chapters[1];
-    assert_eq!(notes.title, "1");
-    assert!(notes
-        .blocks
-        .iter()
-        .any(|b| b.kind == BlockKind::P && b.text() == "Текст примечания."));
+    // Примечания из <body name="notes"> хранятся отдельно от глав (Book.notes),
+    // а не отдельной главой в оглавлении.
 }
 
 #[test]

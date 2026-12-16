@@ -723,5 +723,6 @@ pub fn parse_epub(bytes: &[u8], fallback_title: Option<&str>) -> Result<Book, St
         format: "epub".to_string(),
         chapters,
         cover,
+        notes: Vec::new(),
     })
 }
