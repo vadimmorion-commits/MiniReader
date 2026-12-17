@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontResourceExW, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, ReleaseDC,
     GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC,
     SaveDC, SelectObject, SetBkMode, SetMapMode, SetTextCharacterExtra, SetTextColor, SetViewportExtEx,
     SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageExtraInfo, GetMessageW,
-    GetSystemMetrics, GetWindowLongW, GetWindowPlacement, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowPlacement, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongW, SetWindowPlacement, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HWND_TOP, IDC_ARROW, IDC_HAND, MB_ICONERROR,
     MB_OK, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SM_DIGITIZER, SM_MAXIMUMTOUCHES, SWP_FRAMECHANGED,
@@ -724,12 +724,14 @@ extern "system" {
         dy: i32,
         dw: i32,
         dh: i32,
-        sx: f32,
-        sy: f32,
-        sw: f32,
-        sh: f32,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
         unit: i32,
         attrs: *const c_void,
+        callback: *const c_void,
+        callback_data: *const c_void,
     ) -> i32;
     fn GdipSetSmoothingMode(graphics: *mut c_void, mode: i32) -> i32;
     fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
@@ -823,7 +825,7 @@ pub fn load_image(path: &Path) -> Option<Image> {
                 let mut g: *mut c_void = ptr::null_mut();
                 if GdipGetImageGraphicsContext(thumb, &mut g) == 0 && !g.is_null() {
                     GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-                    GdipDrawImageRectRectI(g, bitmap, 0, 0, tw, th, 0.0, 0.0, w as f32, h as f32, 2, ptr::null());
+                    GdipDrawImageRectRectI(g, bitmap, 0, 0, tw, th, 0, 0, w as i32, h as i32, 2, ptr::null(), ptr::null(), ptr::null());
                     GdipDeleteGraphics(g);
                     GdipDisposeImage(bitmap);
                     return Some(Image { ptr: thumb, w: tw, h: th });
@@ -904,7 +906,36 @@ impl Painter {
         );
         self.with_gp_device(|g| unsafe {
             GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-            GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0.0, 0.0, img.w as f32, img.h as f32, 2 /* UnitPixel */, ptr::null());
+            GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0, 0, img.w, img.h, 2 /* UnitPixel */, ptr::null(), ptr::null(), ptr::null());
+        });
+    }
+
+    /// Рисует буфер BGRA (страница PDF/DjVu) с источником в пикселях
+    /// `(sx, sy, sw, sh)` и назначением в логических координатах.
+    pub fn draw_bgra(&self, px: &[u8], w: i32, h: i32, src: (i32, i32, i32, i32), dst: (i32, i32, i32, i32)) {
+        let (sx, sy, sw, sh) = src;
+        let (x, y, dw, dh) = dst;
+        if w <= 0 || h <= 0 || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || px.len() < (w * h * 4) as usize {
+            return;
+        }
+        let s = self.scale;
+        let (dx, dy, dwd, dhd) = (
+            (x as f32 * s).round() as i32,
+            (y as f32 * s).round() as i32,
+            (dw as f32 * s).round().max(1.0) as i32,
+            (dh as f32 * s).round().max(1.0) as i32,
+        );
+        let mut bmp: *mut c_void = ptr::null_mut();
+        let st = unsafe {
+            GdipCreateBitmapFromScan0(w, h, w * 4, 0x0026200A /* PixelFormat32bppARGB */, px.as_ptr() as *mut u8, &mut bmp)
+        };
+        if st != 0 || bmp.is_null() {
+            return;
+        }
+        self.with_gp_device(|g| unsafe {
+            GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
+            GdipDrawImageRectRectI(g, bmp, dx, dy, dwd, dhd, sx, sy, sw, sh, 2 /* UnitPixel */, ptr::null(), ptr::null(), ptr::null());
+            GdipDisposeImage(bmp);
         });
     }
 
@@ -948,11 +979,10 @@ impl Painter {
             self.with_gp_device(|g| unsafe {
                 let mut attrs: *mut c_void = ptr::null_mut();
                 if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
-                    GdipSetImageAttributesColorMatrix(attrs, 0, 1, &cm, ptr::null(), 0);
+                    GdipSetImageAttributesColorMatrix(attrs, 1 /* Bitmap */, 1, &cm, ptr::null(), 0);
                     GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-                    GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0.0, 0.0, img.w as f32, img.h as f32, 2, attrs);
+                    ok = GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0, 0, img.w, img.h, 2, attrs, ptr::null(), ptr::null()) == 0;
                     GdipDisposeImageAttributes(attrs);
-                    ok = true;
                 }
             });
             ok
@@ -1146,6 +1176,67 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+fn snapshot(path: &str, pw: i32, ph: i32, dpi: i32) {
+    unsafe {
+        let app = &mut *APP_PTR.load(Ordering::Relaxed);
+        app.on_event(Event::DpiChanged(dpi as u32, None));
+        app.on_event(Event::Resize(pw, ph));
+        if let Ok(keys) = std::env::var("MR_SNAPSHOT_KEYS") {
+            for k in keys.split(',').filter_map(|s| s.trim().parse::<u32>().ok()) {
+                app.on_event(Event::Key(k));
+                app.on_event(Event::Timer(0));
+            }
+        }
+        let scr = GetDC(ptr::null_mut());
+        let mem = CreateCompatibleDC(scr);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = pw;
+        bmi.bmiHeader.biHeight = -ph;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = ptr::null_mut();
+        let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if !dib.is_null() {
+            let old = SelectObject(mem, dib as _);
+            SetMapMode(mem, MM_ANISOTROPIC);
+            SetWindowExtEx(mem, 96, 96, ptr::null_mut());
+            SetViewportExtEx(mem, dpi, dpi, ptr::null_mut());
+            let mut painter = Painter { hdc: mem, scale: dpi as f32 / 96.0 };
+            app.paint(&mut painter);
+            SetMapMode(mem, MM_TEXT);
+            let src = std::slice::from_raw_parts(bits as *const u8, (pw * ph * 4) as usize);
+            let mut out = Vec::with_capacity(54 + src.len());
+            let file_size = 54u32 + src.len() as u32;
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&file_size.to_le_bytes());
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&pw.to_le_bytes());
+            out.extend_from_slice(&ph.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 16]);
+            for y in (0..ph).rev() {
+                let row = &src[(y * pw * 4) as usize..((y + 1) * pw * 4) as usize];
+                out.extend_from_slice(row);
+            }
+            let _ = std::fs::write(path, out);
+            SelectObject(mem, old);
+            DeleteObject(dib as _);
+        }
+        DeleteDC(mem);
+        ReleaseDC(ptr::null_mut(), scr);
+    }
+}
+
+/// Переиспользуемый буфер кадра: (ширина, высота, memDC, DIB, старый объект).
+static mut BACKBUF: (i32, i32, isize, isize, isize) = (0, 0, 0, 0, 0);
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
@@ -1155,18 +1246,37 @@ fn paint(hwnd: HWND) {
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         if w > 0 && h > 0 {
-            let mem = CreateCompatibleDC(hdc);
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            let mut bits: *mut c_void = ptr::null_mut();
-            let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-            if !dib.is_null() {
-                let old = SelectObject(mem, dib as _);
+            let bb = ptr::addr_of_mut!(BACKBUF);
+            let mut st = *bb;
+            if st.0 != w || st.1 != h || st.2 == 0 {
+                if st.2 != 0 {
+                    SelectObject(st.2 as _, st.4 as _);
+                    DeleteObject(st.3 as _);
+                    DeleteDC(st.2 as _);
+                }
+                st = (0, 0, 0, 0, 0);
+                let scr = GetDC(ptr::null_mut());
+                let mem = CreateCompatibleDC(scr);
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                let mut bits: *mut c_void = ptr::null_mut();
+                let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                ReleaseDC(ptr::null_mut(), scr);
+                if !dib.is_null() {
+                    let old = SelectObject(mem, dib as _);
+                    st = (w, h, mem as isize, dib as isize, old as isize);
+                } else {
+                    DeleteDC(mem);
+                }
+                *bb = st;
+            }
+            if st.2 != 0 {
+                let mem = st.2 as _;
                 let dpi = {
                     let d = GetDpiForWindow(hwnd);
                     if d <= 0 { 96 } else { d }
@@ -1184,10 +1294,7 @@ fn paint(hwnd: HWND) {
 
                 SetMapMode(mem, MM_TEXT);
                 BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteObject(dib as _);
             }
-            DeleteDC(mem);
         }
         EndPaint(hwnd, &ps);
     }
@@ -1198,6 +1305,7 @@ pub fn run(mut app: App) {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     init_fonts();
+    set_timer_precise();
     app.startup();
 
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
@@ -1213,11 +1321,30 @@ pub fn run(mut app: App) {
         wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         wc.hbrBackground = ptr::null_mut();
         wc.lpszClassName = class_name.as_ptr();
+        // Иконка приложения из ресурса №1 (assets/minireader-icon.ico, вшит в exe через build.rs):
+        // hIcon — панель задач и Alt+Tab, hIconSm — заголовок окна.
+        const IMAGE_ICON: u32 = 1;
+        const LR_DEFAULTCOLOR: u32 = 0;
+        wc.hIcon = LoadImageW(hinstance, 1 as _, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+        wc.hIconSm = LoadImageW(hinstance, 1 as _, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
         RegisterClassExW(&wc);
 
         let boxed = Box::new(app);
         let ptr = Box::into_raw(boxed);
         APP_PTR.store(ptr, Ordering::Relaxed);
+
+        if let Some(spec) = std::env::var_os("MR_SNAPSHOT") {
+            let parts: Vec<String> = spec.to_string_lossy().split(',').map(|s| s.trim().to_string()).collect();
+            if parts.len() >= 4 {
+                let w: i32 = parts[1].parse().unwrap_or(1200);
+                let h: i32 = parts[2].parse().unwrap_or(700);
+                let dpi: i32 = parts[3].parse().unwrap_or(96);
+                snapshot(&parts[0], w, h, dpi);
+            }
+            let _ = Box::from_raw(ptr);
+            APP_PTR.store(ptr::null_mut(), Ordering::Relaxed);
+            return;
+        }
 
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
@@ -1268,7 +1395,7 @@ pub fn run(mut app: App) {
 pub fn pick_book_file() -> Option<String> {
     unsafe {
         let hwnd = HWND_MAIN;
-        let filter: Vec<u16> = "Книги (*.fb2;*.epub;*.txt)\0*.fb2;*.epub;*.txt\0Все файлы (*.*)\0*.*\0\0"
+        let filter: Vec<u16> = "Книги (*.fb2;*.epub;*.txt;*.pdf;*.djvu;*.djv)\0*.fb2;*.epub;*.txt;*.pdf;*.djvu;*.djv\0Все файлы (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
         let title: Vec<u16> = "Добавить книгу в MiniReader\0".encode_utf16().collect();
@@ -1310,6 +1437,35 @@ pub fn kill_timer() {
         if !hwnd.is_null() {
             KillTimer(hwnd, 1);
         }
+    }
+}
+
+pub fn set_anim_timer(ms: u32) {
+    unsafe {
+        let hwnd = HWND_MAIN;
+        if !hwnd.is_null() {
+            SetTimer(hwnd, 2, ms, None);
+        }
+    }
+}
+
+pub fn kill_anim_timer() {
+    unsafe {
+        let hwnd = HWND_MAIN;
+        if !hwnd.is_null() {
+            KillTimer(hwnd, 2);
+        }
+    }
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+}
+
+pub fn set_timer_precise() {
+    unsafe {
+        timeBeginPeriod(1);
     }
 }
 

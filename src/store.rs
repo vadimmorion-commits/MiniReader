@@ -15,6 +15,13 @@ use crate::settings::Settings;
 
 /// Максимальный размер файла книги (80 МБ) и обложки (8 МБ) для защиты от OOM.
 pub const MAX_BOOK_BYTES: u64 = 80 * 1024 * 1024;
+/// Лимит для постраничных форматов (PDF/DjVu), которые не читаются в память.
+pub const MAX_PAGED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Постраничный формат (движок pdfium/djvulibre).
+pub fn is_paged_ext(ext: &str) -> bool {
+    matches!(ext, "pdf" | "djvu" | "djv")
+}
 pub const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
 const SEED: [(&str, &[u8], &str, &str); 3] = [
@@ -189,18 +196,33 @@ impl Store {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase())
                 .unwrap_or_else(|| "txt".into());
-            if !matches!(ext.as_str(), "fb2" | "epub" | "txt") {
+            if !matches!(ext.as_str(), "fb2" | "epub" | "txt" | "pdf" | "djvu" | "djv") {
                 continue;
             }
             if self.books.iter().any(|b| b.id == stem) {
                 continue;
             }
             let Ok(meta) = fs::metadata(&path) else { continue };
+            let file_name = format!("{}.{}", stem, ext);
+            if is_paged_ext(&ext) {
+                // Постраничные форматы не читаем в память: только запись в библиотеку.
+                self.books.push(BookRecord {
+                    id: stem.to_string(),
+                    title: stem.to_string(),
+                    author: String::new(),
+                    format: ext,
+                    source_name: file_name,
+                    size: meta.len(),
+                    added_at: now_ms(),
+                });
+                let _ = fs::write(self.no_cover_marker(stem), b"");
+                recovered += 1;
+                continue;
+            }
             if meta.len() > MAX_BOOK_BYTES {
                 continue;
             }
             let Ok(bytes) = fs::read(&path) else { continue };
-            let file_name = format!("{}.{}", stem, ext);
             let (title, author) = match parse_book(&file_name, &bytes, None, None) {
                 Ok(parsed) => {
                     self.write_cover(stem, parsed.cover.as_deref());
@@ -311,7 +333,7 @@ impl Store {
             if self.cover_path(&rec.id).exists() || self.no_cover_marker(&rec.id).exists() {
                 continue;
             }
-            if rec.format == "txt" {
+            if rec.format == "txt" || is_paged_ext(&rec.format) {
                 let _ = fs::write(self.no_cover_marker(&rec.id), b"");
                 continue;
             }
@@ -358,8 +380,41 @@ impl Store {
         if self.has_duplicate(&name, meta.len()) {
             return Err(format!("«{}» уже есть в библиотеке", name));
         }
+        if let Some(fmt) = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+            if is_paged_ext(&fmt) {
+                return self.import_paged_path(p, &name, &fmt, meta.len());
+            }
+        }
         let bytes = fs::read(p).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
         self.import_bytes(&name, &bytes, None, None)
+    }
+
+    /// Импорт PDF/DjVu: файл копируется в библиотеку без чтения в память,
+    /// допускаются файлы до 512 МБ.
+    fn import_paged_path(&mut self, p: &Path, name: &str, fmt: &str, size: u64) -> Result<String, String> {
+        if size > MAX_PAGED_BYTES {
+            return Err(format!("«{}» превышает лимит 512 МБ", name));
+        }
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+        let mut id = format!("b{:x}{:x}", now_ms(), hash_str(name) & 0xfffff);
+        while self.books.iter().any(|b| b.id == id) {
+            id.push('x');
+        }
+        let rec = BookRecord {
+            id: id.clone(),
+            title: stem,
+            author: String::new(),
+            format: fmt.to_string(),
+            source_name: name.to_string(),
+            size,
+            added_at: now_ms(),
+        };
+        fs::create_dir_all(self.dir.join("books")).map_err(|e| e.to_string())?;
+        fs::copy(p, self.book_path(&rec)).map_err(|e| format!("Не удалось сохранить книгу: {}", e))?;
+        let _ = fs::write(self.no_cover_marker(&id), b"");
+        self.books.push(rec);
+        self.save();
+        Ok(id)
     }
 
     pub fn import_bytes(&mut self, name: &str, bytes: &[u8], fallback_title: Option<&str>, author: Option<&str>) -> Result<String, String> {

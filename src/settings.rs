@@ -75,7 +75,7 @@ pub const ZONES: [(&str, &str, &str); 2] = [
 
 pub const FONT_SIZE_RANGE: (f64, f64) = (16.0, 48.0);
 pub const LINE_HEIGHT_RANGE: (f64, f64) = (1.25, 2.2);
-pub const MEASURE_RANGE: (f64, f64) = (24.0, 64.0);
+pub const MEASURE_RANGE: (f64, f64) = (24.0, 120.0);
 pub const MARGIN_X_RANGE: (f64, f64) = (0.0, 96.0);
 pub const PAD_V_RANGE: (f64, f64) = (0.0, 64.0);
 pub const LETTER_SPACING_RANGE: (f64, f64) = (-1.0, 3.0);
@@ -115,12 +115,22 @@ pub struct Settings {
     pub library_sort: String,
     /// Показывать нижние кнопки «Назад / Вперёд» (если выключено — тонкая строка прогресса 26px).
     pub show_nav_buttons: bool,
+    /// Объединить верхнюю и нижнюю панели в одну компактную панель только с иконками.
+    pub single_bar: bool,
+    /// Растянуть текст на всю полезную ширину окна (игнорировать ограничение measure).
+    pub full_width: bool,
     /// Ширина правой зоны листания вперёд (0.40 / 0.50 / 0.60).
     pub right_zone_pct: f64,
     /// Плавная вертикальная прокрутка текста пальцем 1:1.
     pub touch_scroll: bool,
     /// Запрашивать подтверждение при нажатии на крестик закрытия окна (WM_CLOSE).
     pub confirm_exit: bool,
+    /// Цветовой режим PDF/DjVu: 0 — оригинал, 1 — приглушённый (сепия), 2 — ночной (инверсия).
+    pub pdf_color_mode: u8,
+    /// Масштаб страниц PDF/DjVu (1.0 — по ширине окна).
+    pub pdf_zoom: f64,
+    /// Автообрезка белых полей страниц PDF/DjVu.
+    pub pdf_auto_crop: bool,
 }
 
 impl Default for Settings {
@@ -148,9 +158,14 @@ impl Default for Settings {
             library_view: "medium".into(),
             library_sort: "recent".into(),
             show_nav_buttons: true,
+            single_bar: false,
+            full_width: false,
             right_zone_pct: 0.50,
             touch_scroll: true,
             confirm_exit: true,
+            pdf_color_mode: 0,
+            pdf_zoom: 1.0,
+            pdf_auto_crop: true,
         }
     }
 }
@@ -232,12 +247,17 @@ impl Settings {
                 if LIBRARY_SORTS.iter().any(|(id, _)| *id == ls) { ls } else { d.library_sort }
             },
             show_nav_buttons: raw.get("showNavButtons").and_then(|v| v.as_bool()).unwrap_or(d.show_nav_buttons),
+            single_bar: raw.get("singleBar").and_then(|v| v.as_bool()).unwrap_or(d.single_bar),
+            full_width: raw.get("fullWidth").and_then(|v| v.as_bool()).unwrap_or(d.full_width),
             right_zone_pct: {
                 let rz = raw.get("rightZonePct").and_then(|v| v.as_f64()).unwrap_or(d.right_zone_pct);
                 if RIGHT_ZONES.iter().any(|z| (z - rz).abs() < 1e-6) { rz } else { d.right_zone_pct }
             },
             touch_scroll: raw.get("touchScroll").and_then(|v| v.as_bool()).unwrap_or(d.touch_scroll),
             confirm_exit: raw.get("confirmExit").and_then(|v| v.as_bool()).unwrap_or(d.confirm_exit),
+            pdf_color_mode: clamp_num(raw.get("pdfColorMode").and_then(|v| v.as_f64()), (0.0, 2.0), d.pdf_color_mode as f64).round() as u8,
+            pdf_zoom: round2(clamp_num(raw.get("pdfZoom").and_then(|v| v.as_f64()), (0.5, 4.0), d.pdf_zoom)),
+            pdf_auto_crop: raw.get("pdfAutoCrop").and_then(|v| v.as_bool()).unwrap_or(d.pdf_auto_crop),
         }
     }
 
@@ -266,9 +286,14 @@ impl Settings {
             ("libraryView".into(), s(&self.library_view)),
             ("librarySort".into(), s(&self.library_sort)),
             ("showNavButtons".into(), Json::Bool(self.show_nav_buttons)),
+            ("singleBar".into(), Json::Bool(self.single_bar)),
+            ("fullWidth".into(), Json::Bool(self.full_width)),
             ("rightZonePct".into(), num(self.right_zone_pct)),
             ("touchScroll".into(), Json::Bool(self.touch_scroll)),
             ("confirmExit".into(), Json::Bool(self.confirm_exit)),
+            ("pdfColorMode".into(), num(self.pdf_color_mode as f64)),
+            ("pdfZoom".into(), num(self.pdf_zoom)),
+            ("pdfAutoCrop".into(), Json::Bool(self.pdf_auto_crop)),
         ])
     }
 }
@@ -343,6 +368,8 @@ mod tests {
         assert_eq!(s.library_view, "medium");
         assert_eq!(s.library_sort, "recent");
         assert!(s.show_nav_buttons);
+        assert!(!s.single_bar);
+        assert!(!s.full_width);
         assert_eq!(s.right_zone_pct, 0.50);
         assert!(s.touch_scroll);
         assert!(s.confirm_exit);

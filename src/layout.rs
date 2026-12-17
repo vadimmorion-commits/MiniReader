@@ -559,6 +559,19 @@ impl DocLayout {
         lo
     }
 
+    /// Приводит scroll к верхней границе целой строки, чтобы верхняя строка
+    /// страницы не рисовалась «обрезком» под шапкой.
+    pub fn snap_scroll_to_line(&self, scroll: f64) -> f64 {
+        let idx = self.top_line_index(scroll);
+        if let Some(l) = self.lines.get(idx) {
+            let y = l.y as f64;
+            if y < scroll {
+                return y;
+            }
+        }
+        scroll
+    }
+
     pub fn anchor_at(&self, scroll: f64) -> Anchor {
         let idx = self.top_line_index(scroll);
         if let Some(l) = self.lines.get(idx) {

@@ -1525,8 +1525,47 @@ impl App {
         };
         let mut footnote_hits: Vec<((i32, i32, i32, i32), usize)> = Vec::new();
 
+        // PDF/DjVu: постраничный рендер движком (pdfium / djvulibre) в область чтения.
+        let fixed_info = {
+            let Some(reader) = self.reader.as_mut() else { return };
+            match reader.fixed.as_mut() {
+                Some(f) => {
+                    let clip = p.push_clip(0, ctop, w, ch);
+                    let items = f.prepare_view(0, ctop, w, ch, self.scale);
+                    for it in &items {
+                        let Some((px, sw, sh)) = f.cached_px(it.page, it.width_px) else { continue };
+                        let (sx0, sy0, swf, shf) = it.src;
+                        let src = (
+                            (sx0 * sw as f32).round() as i32,
+                            (sy0 * sh as f32).round() as i32,
+                            (swf * sw as f32).round().max(1.0) as i32,
+                            (shf * sh as f32).round().max(1.0) as i32,
+                        );
+                        p.draw_bgra(px, sw, sh, src, it.dst);
+                    }
+                    p.pop_clip(clip);
+                    let n = f.page_count().max(1) as i64;
+                    let cur = f.current_page_at(f.scroll, w as f32) as i64;
+                    let percent = ((cur + 1) * 100 / n).min(100);
+                    let info = paging::PageInfo {
+                        step: ch as f64,
+                        max: f.max_scroll(w as f32, ch as f32),
+                        page: cur + 1,
+                        pages: n,
+                        percent,
+                        at_start: cur == 0,
+                        at_end: cur + 1 >= n,
+                    };
+                    Some((info, reader.book.title.clone()))
+                }
+                None => None,
+            }
+        };
+
         // Страница книги
-        let (info, book_title) = {
+        let (info, book_title) = match fixed_info {
+            Some(x) => x,
+            None => {
             let Some(reader) = &self.reader else { return };
             let col_w = reader.layout.params.width;
             let col_x = (w - col_w) / 2;
@@ -1540,6 +1579,10 @@ impl App {
                     break;
                 }
                 if ly + line.h < ctop {
+                    continue;
+                }
+                let touch_drag = self.dragging && self.store.settings.touch_scroll;
+                if ly < ctop && !touch_drag {
                     continue;
                 }
                 if active_search_line == Some(line_idx) {
@@ -1585,16 +1628,104 @@ impl App {
             p.pop_clip(clip);
             let info = paging::page_info(reader.scroll, reader.layout.height as f64, ch as f64, self.store.settings.overlap);
             (info, reader.book.title.clone())
+            }
         };
         for ((fx, fy, fw, fh), nidx) in footnote_hits {
             self.hit(fx, fy, fw, fh, 4, Action::ShowFootnote(nidx));
         }
 
-        let show_panels = self.store.settings.panels || self.store.settings.zones == "buttons" || tok.mouse;
+        let single_bar = self.store.settings.single_bar;
+        let show_panels = single_bar || self.store.settings.panels || self.store.settings.zones == "buttons" || tok.mouse;
         let panel_open = self.panel != Panel::None;
+        let clock = platform::local_time_hm();
+        let status = match self.remaining_minutes() {
+            Some(m) => format!("Стр. {}/{} · {}% · ~{} мин · {}", info.page, info.pages, info.percent, m, clock),
+            None => format!("Стр. {}/{} · {}% · {}", info.page, info.pages, info.percent, clock),
+        };
+        let prev_enabled = !info.at_start;
+        let next_enabled = !info.at_end;
 
-        // Верхняя панель: адаптивная (на узких экранах 480–680px — иконки без перекрытия!).
-        if show_panels {
+        // Верхняя панель: либо единая компактная иконочная (single_bar), либо стандартная адаптивная.
+        if show_panels && single_bar {
+            let tbh = tok.top_h;
+            p.fill_rect(0, 0, w, tbh, pal.surface);
+            p.fill_rect(0, tbh - 1, w, 1, pal.border);
+
+            let btn_h = if tok.mouse { 32 } else { 42 };
+            let by = ((tbh - 3) - btn_h).max(2) / 2;
+            let gap = 5;
+
+            let left_icons: [(Icon, Option<Panel>, Action); 5] = [
+                (Icon::BackLibrary, None, Action::BackToLibrary),
+                (Icon::Search, None, Action::ToggleBookSearch),
+                (Icon::BookmarkAdd, None, Action::AddBookmark),
+                (Icon::Bookmarks, Some(Panel::Bookmarks), Action::OpenPanel(Panel::Bookmarks)),
+                (Icon::Toc, Some(Panel::Toc), Action::OpenPanel(Panel::Toc)),
+            ];
+            let mut lx = 10;
+            for (icon, pkind, action) in left_icons {
+                let active = pkind.map_or(matches!(action, Action::ToggleBookSearch) && self.search_open, |pk| self.panel == pk);
+                let (bg, fg) = if active {
+                    (pal.accent, pal.on_accent)
+                } else {
+                    self.btn_fill(pal, lx, by, btn_h, btn_h, false, true)
+                };
+                p.round_rect(lx, by, btn_h, btn_h, tok.radius_btn, bg);
+                draw_icon(p, icon, lx + (btn_h - tok.icon_sm) / 2, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, fg);
+                self.hit(lx, by, btn_h, btn_h, tok.radius_btn, action);
+                lx += btn_h + gap;
+            }
+
+            let right_icons: [(Icon, bool, bool, bool, Action); 4] = [
+                (Icon::Prev, false, false, prev_enabled, Action::PrevPage),
+                (Icon::Next, true, false, next_enabled, Action::NextPage),
+                (Icon::Settings, false, self.panel == Panel::Settings, true, Action::OpenPanel(Panel::Settings)),
+                (Icon::Fullscreen, false, self.fullscreen, true, Action::ToggleFullscreen),
+            ];
+            let total_r = right_icons.len() as i32 * btn_h + (right_icons.len() as i32 - 1) * gap;
+            let rx_start = (w - 10 - total_r).max(lx + 8);
+            let mut rx_cur = rx_start;
+            for (icon, primary, active, enabled, action) in right_icons {
+                let (bg, fg) = if active {
+                    (pal.accent, pal.on_accent)
+                } else {
+                    self.btn_fill(pal, rx_cur, by, btn_h, btn_h, primary, enabled)
+                };
+                p.round_rect(rx_cur, by, btn_h, btn_h, tok.radius_btn, bg);
+                draw_icon(p, icon, rx_cur + (btn_h - tok.icon_sm) / 2, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, fg);
+                if enabled {
+                    self.hit(rx_cur, by, btn_h, btn_h, tok.radius_btn, action);
+                }
+                rx_cur += btn_h + gap;
+            }
+
+            let mid_x = lx + 8;
+            let mid_w = rx_start - mid_x - 8;
+            if mid_w > 64 {
+                let compact_status = if mid_w >= 260 {
+                    status.clone()
+                } else {
+                    format!("{}/{} · {}% · {}", info.page, info.pages, info.percent, clock)
+                };
+                p.text_box(
+                    &compact_status,
+                    mid_x,
+                    by,
+                    mid_w,
+                    btn_h,
+                    sans(12, false),
+                    pal.muted,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS,
+                );
+            }
+
+            // Встроенная полоса прогресса / перемотки по нижней кромке единой панели (3px)
+            let bar_y = tbh - 3;
+            p.fill_rect(0, bar_y, w, 3, pal.surface2);
+            let fill_w = ((w as f64 * info.percent as f64 / 100.0).round() as i32).max(4).min(w);
+            p.fill_rect(0, bar_y, fill_w, 3, pal.accent);
+            self.scrub_rect = Some((0, bar_y - 3, w, 8));
+        } else if show_panels {
             let tbh = tok.top_h;
             p.fill_rect(0, 0, w, tbh, pal.surface);
             p.fill_rect(0, tbh - 1, w, 1, pal.border);
@@ -1771,17 +1902,11 @@ impl App {
             p.text_box(&fn_body, fx + 16, fy + 38, fw - 32, fh - 48, sans(14, false), pal.text, DT_WORDBREAK | DT_LEFT);
         }
 
-        // Нижняя панель: интерактивный бегунок прогресса + время до конца + часы (ТЗ §4.5)
+        // Нижняя панель: скрыта в режиме единой компактной панели (single_bar)
+        if !single_bar && tok.bottom_h > 0 {
         let by0 = h - tok.bottom_h;
         p.fill_rect(0, by0, w, tok.bottom_h, pal.surface);
         p.fill_rect(0, by0, w, 1, pal.border);
-        let clock = platform::local_time_hm();
-        let status = match self.remaining_minutes() {
-            Some(m) => format!("Стр. {}/{} · {}% · ~{} мин · {}", info.page, info.pages, info.percent, m, clock),
-            None => format!("Стр. {}/{} · {}% · {}", info.page, info.pages, info.percent, clock),
-        };
-        let prev_enabled = !info.at_start;
-        let next_enabled = !info.at_end;
 
         if !self.store.settings.show_nav_buttons {
             let status_w = 235.min(w - 60);
@@ -1881,9 +2006,14 @@ impl App {
                 self.hit(nx, btn_y, bw, btn_h, 14, Action::NextPage);
             }
         }
+        }
 
-        if panel_open {
+        if panel_open || self.panel_anim > 0.01 {
+            let hits_before = self.hits.len();
             self.paint_sheet(p, pal, tok, &info);
+            if self.panel == Panel::None {
+                self.hits.truncate(hits_before);
+            }
         }
     }
 
@@ -1893,7 +2023,9 @@ impl App {
         let (w, h) = (self.win_w, self.win_h);
         let max_sw = 680.min(w - 24);
         let sx = (w - max_sw) / 2;
-        let sy = tok.top_h + 8;
+        let shown = if self.panel != Panel::None { self.panel } else { self.panel_shown };
+        let slide = ((1.0 - self.panel_anim).clamp(0.0, 1.0).powi(2) * 48.0) as i32;
+        let sy = tok.top_h + 8 + slide;
         let sw = max_sw;
         let sh = h - tok.top_h - tok.bottom_h - 16;
         if sh < 90 {
@@ -1902,7 +2034,7 @@ impl App {
         p.round_rect(sx, sy, sw, sh, tok.radius_card + 2, pal.surface);
         p.border_round_rect(sx, sy, sw, sh, tok.radius_card + 2, pal.border, 1);
 
-        let title = match self.panel {
+        let title = match shown {
             Panel::Toc => "Оглавление",
             Panel::Bookmarks => "Закладки",
             Panel::Settings => "Настройки",
@@ -1934,7 +2066,7 @@ impl App {
         let rows_top = sy + head_h + 6;
         let rows_h = (sh - head_h - 14).max(20);
 
-        match self.panel {
+        match shown {
             Panel::Toc => self.paint_toc(p, pal, tok, rx, rows_top, rw, rows_h),
             Panel::Bookmarks => self.paint_bookmarks(p, pal, tok, rx, rows_top, rw, rows_h),
             Panel::Settings => self.paint_settings(p, pal, tok, rx, rows_top, rw, rows_h),
@@ -2132,11 +2264,12 @@ impl App {
             all_fonts.push((format!("custom:{}", cf), cf.clone()));
         }
 
-        let rows: [(&str, u8); 24] = [
+        let rows: [(&str, u8); 28] = [
             ("Шрифт", 0),
             ("Размер шрифта", 1),
             ("Межстрочный интервал", 2),
             ("Межбуквенный интервал", 17),
+            ("Текст на всю ширину", 24),
             ("Ширина полосы", 3),
             ("Боковые поля", 4),
             ("Отступы сверху и снизу", 5),
@@ -2150,6 +2283,9 @@ impl App {
             ("Зоны касания", 11),
             ("Правая зона «Вперёд»", 20),
             ("Прокрутка пальцем (1:1)", 21),
+            ("PDF/DjVu: масштаб страниц", 26),
+            ("PDF/DjVu: цвет и поля", 27),
+            ("Компоновка панелей", 25),
             ("Кнопки Назад/Вперёд внизу", 22),
             ("Подтверждать выход по ×", 23),
             ("Панели при открытии", 12),
@@ -2171,6 +2307,12 @@ impl App {
                 if stacked { 28 + grid_h + 8 } else { grid_h.max(tok.row_h) + 8 }
             } else if kind == 13 {
                 ctrl_h + 24
+            } else if kind == 27 {
+                if stacked {
+                    26 + ctrl_h * 2 + 6 + 14
+                } else {
+                    ctrl_h * 2 + 6
+                }
             } else if stacked {
                 26 + ctrl_h + 14
             } else {
@@ -2257,12 +2399,22 @@ impl App {
                                 s.letter_spacing > LETTER_SPACING_RANGE.0 + 1e-6, s.letter_spacing < LETTER_SPACING_RANGE.1 - 1e-6, visible,
                             );
                         }
+                        24 => {
+                            let lbl = if s.full_width { "На всю ширину" } else { "Колонка" };
+                            self.chip(p, pal, tok, x1, cy, 150.min(cw), ctrl_h, lbl, s.full_width, true, visible, Action::ToggleFullWidth);
+                        }
                         3 => {
-                            let val = format!("{} симв.", s.measure.round() as i32);
+                            let val = if s.full_width {
+                                "Вся ширина".to_string()
+                            } else {
+                                format!("{} симв.", s.measure.round() as i32)
+                            };
                             self.stepper(
                                 p, pal, tok, x1, cy, cw, ctrl_h, &val,
                                 Action::MeasureDelta(-2), Action::MeasureDelta(2),
-                                s.measure > MEASURE_RANGE.0, s.measure < MEASURE_RANGE.1, visible,
+                                !s.full_width && s.measure > MEASURE_RANGE.0,
+                                !s.full_width && s.measure < MEASURE_RANGE.1,
+                                visible,
                             );
                         }
                         4 => {
@@ -2322,6 +2474,32 @@ impl App {
                             let lbl = if s.auto_theme { "Вкл" } else { "Выкл" };
                             self.chip(p, pal, tok, x1, cy, 96.min(cw), ctrl_h, lbl, s.auto_theme, true, visible, Action::ToggleAutoTheme);
                         }
+                        26 => {
+                            // Масштаб страниц PDF/DjVu: − / значение / +.
+                            let cwid = (cw - 2 * 6) / 3;
+                            self.chip(p, pal, tok, x1, cy, cwid, ctrl_h, "−", false, true, visible, Action::PdfZoomOut);
+                            let zx = x1 + cwid + 6;
+                            let zlbl = if (s.pdf_zoom - 1.0).abs() < 1e-6 {
+                                "По ширине".to_string()
+                            } else {
+                                format!("×{:.2}", s.pdf_zoom)
+                            };
+                            self.chip(p, pal, tok, zx, cy, cwid, ctrl_h, &zlbl, true, false, visible, Action::SetPdfColorMode(s.pdf_color_mode));
+                            let zx2 = x1 + 2 * (cwid + 6);
+                            self.chip(p, pal, tok, zx2, cy, cwid, ctrl_h, "+", false, true, visible, Action::PdfZoomIn);
+                        }
+                        27 => {
+                            let labels = ["Оригинал", "Приглушённый", "Ночной"];
+                            let cwid = (cw - 2 * 6) / 3;
+                            for (mi, mlabel) in labels.iter().enumerate() {
+                                let sel = s.pdf_color_mode == mi as u8;
+                                let mx = x1 + mi as i32 * (cwid + 6);
+                                self.chip(p, pal, tok, mx, cy, cwid, ctrl_h, mlabel, sel, true, visible, Action::SetPdfColorMode(mi as u8));
+                            }
+                            let ay = cy + ctrl_h + 6;
+                            let albl = if s.pdf_auto_crop { "Обрезка полей: Вкл" } else { "Обрезка полей: Выкл" };
+                            self.chip(p, pal, tok, x1, ay, cw, ctrl_h, albl, s.pdf_auto_crop, true, visible, Action::TogglePdfAutoCrop);
+                        }
                         7 => {
                             let labels = ["0%", "5%", "10%", "15%", "20%"];
                             let cwid = (cw - 4 * 6) / 5;
@@ -2364,9 +2542,13 @@ impl App {
                             let lbl = if s.touch_scroll { "Плавная 1:1" } else { "Выкл" };
                             self.chip(p, pal, tok, x1, cy, 136.min(cw), ctrl_h, lbl, s.touch_scroll, true, visible, Action::ToggleTouchScroll);
                         }
+                        25 => {
+                            let lbl = if s.single_bar { "Одна (иконки)" } else { "Две панели" };
+                            self.chip(p, pal, tok, x1, cy, 150.min(cw), ctrl_h, lbl, s.single_bar, true, visible, Action::ToggleSingleBar);
+                        }
                         22 => {
                             let lbl = if s.show_nav_buttons { "Показывать" } else { "Скрыты" };
-                            self.chip(p, pal, tok, x1, cy, 136.min(cw), ctrl_h, lbl, s.show_nav_buttons, true, visible, Action::ToggleShowNavButtons);
+                            self.chip(p, pal, tok, x1, cy, 136.min(cw), ctrl_h, lbl, s.show_nav_buttons && !s.single_bar, !s.single_bar, visible, Action::ToggleShowNavButtons);
                         }
                         23 => {
                             let lbl = if s.confirm_exit { "Спрашивать" } else { "Сразу" };

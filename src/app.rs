@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use crate::autofmt;
+use crate::fixed::FixedPageReader;
 use crate::formats::parse_book;
 use crate::layout::{
     layout_book, Anchor, DocLayout, LayoutParams, Metrics, FAMILY_CUSTOM_BASE, FAMILY_GEORGIA, FAMILY_LITERATA,
@@ -79,6 +81,8 @@ pub enum Action {
     ShowFootnote(usize),
     CloseFootnote,
     ToggleShowNavButtons,
+    ToggleSingleBar,
+    ToggleFullWidth,
     SetRightZone(usize),
     ToggleTouchScroll,
     ToggleConfirmExit,
@@ -97,6 +101,13 @@ pub enum Action {
     CheckUpdates,
     AskInstallUpdate,
     DismissUpdateBanner,
+    /// PDF/DjVu: увеличить/уменьшить масштаб страниц.
+    PdfZoomIn,
+    PdfZoomOut,
+    /// PDF/DjVu: переключить цветовой режим (оригинал → приглушённый → ночной).
+    SetPdfColorMode(u8),
+    /// PDF/DjVu: переключить автообрезку полей.
+    TogglePdfAutoCrop,
 }
 
 pub struct Hit {
@@ -110,6 +121,8 @@ pub struct Reader {
     pub book: Book,
     pub layout: DocLayout,
     pub scroll: f64,
+    /// Постраничный документ (PDF/DjVu); None — переформатируемый текст.
+    pub fixed: Option<FixedPageReader>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +132,22 @@ pub enum ScrollCtx {
     Sheet,
     Reader,
     Scrub,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnimKind {
+    Reader,
+    Library,
+    Sheet,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollAnim {
+    kind: AnimKind,
+    from: f64,
+    to: f64,
+    start: Instant,
+    dur_ms: u32,
 }
 
 pub struct App {
@@ -175,7 +204,14 @@ pub struct App {
     down: Option<(f32, f32)>,
     drag_ctx: ScrollCtx,
     drag_start_scroll: f64,
-    dragging: bool,
+    pub(crate) dragging: bool,
+
+    /// Плавная прокрутка: текущая анимация (перелистывание, колесо, прыжки).
+    anim: Option<ScrollAnim>,
+    anim_timer_on: bool,
+    pub(crate) panel_anim: f32,
+    /// Какая панель показывается во время закрытия.
+    pub(crate) panel_shown: Panel,
 }
 
 pub struct GdiMetrics;
@@ -198,9 +234,12 @@ pub fn content_rect_with_bars(win_h: i32, pad_v: f64, top_bar: i32, bottom_bar: 
 }
 
 pub fn column_width(win_w: i32, s: &Settings) -> i32 {
-    ((s.measure * s.font_size).round() as i32)
-        .min((win_w - 2 * s.margin_x.round() as i32).max(120))
-        .max(120)
+    let max_w = (win_w - 2 * s.margin_x.round() as i32).max(120);
+    if s.full_width {
+        max_w
+    } else {
+        ((s.measure * s.font_size).round() as i32).min(max_w).max(120)
+    }
 }
 
 pub fn family_of(s: &Settings) -> u8 {
@@ -268,6 +307,10 @@ impl App {
             drag_ctx: ScrollCtx::None,
             drag_start_scroll: 0.0,
             dragging: false,
+            anim: None,
+            anim_timer_on: false,
+            panel_anim: 0.0,
+            panel_shown: Panel::None,
         }
     }
 
@@ -298,7 +341,9 @@ impl App {
     }
 
     pub fn bottom_bar_h(&self) -> i32 {
-        if !self.store.settings.show_nav_buttons {
+        if self.store.settings.single_bar {
+            0
+        } else if !self.store.settings.show_nav_buttons {
             26
         } else if self.mouse_mode() {
             MOUSE_BOTTOM_BAR_H
@@ -308,7 +353,10 @@ impl App {
     }
 
     pub fn reader_content_rect(&self) -> (i32, i32, i32) {
-        let show_top = self.store.settings.panels || self.store.settings.zones == "buttons" || self.mouse_mode();
+        let show_top = self.store.settings.single_bar
+            || self.store.settings.panels
+            || self.store.settings.zones == "buttons"
+            || self.mouse_mode();
         let top_h = if show_top { self.top_bar_h() } else { 12 };
         content_rect_with_bars(self.win_h, self.store.settings.pad_v, top_h, self.bottom_bar_h())
     }
@@ -391,6 +439,9 @@ impl App {
         match &self.reader {
             Some(r) => {
                 let (_, _, ch) = self.reader_content_rect();
+                if let Some(f) = &r.fixed {
+                    return f.max_scroll(self.win_w as f32, ch as f32);
+                }
                 paging::max_scroll(r.layout.height as f64, ch as f64)
             }
             None => 0.0,
@@ -406,6 +457,9 @@ impl App {
             if r.scroll > max {
                 r.scroll = max;
             }
+            if let Some(f) = r.fixed.as_mut() {
+                f.page = f.current_page_at(r.scroll, self.win_w as f32);
+            }
         }
     }
 
@@ -413,6 +467,14 @@ impl App {
         platform::set_measure_letter_spacing(self.store.settings.letter_spacing.round() as i32);
         let params = self.layout_params();
         if let Some(r) = &mut self.reader {
+            if r.fixed.is_some() {
+                // Постраничные документы не переформатацией: размеры страниц уже кэшированы.
+                self.clamp_scroll();
+                if self.reader.is_some() {
+                    self.persist_progress();
+                }
+                return;
+            }
             let anchor = r.layout.anchor_at(r.scroll);
             let doc = layout_book(&r.book, &params, &GdiMetrics);
             r.scroll = doc.scroll_for_anchor(&anchor);
@@ -428,8 +490,15 @@ impl App {
         let overlap = self.store.settings.overlap;
         let (_, _, ch) = self.reader_content_rect();
         let Some((book_id, anchor, percent, page, pages)) = self.reader.as_ref().map(|r| {
+            if let Some(f) = &r.fixed {
+                let n = f.page_count().max(1);
+                let cur = f.current_page_at(r.scroll, self.win_w as f32);
+                let percent = ((cur + 1) as f64 * 100.0 / n as f64).round().min(100.0) as i64;
+                let anchor = Anchor { chapter: cur, block: 0, offset: 0 };
+                return (r.book_id.clone(), anchor, percent, cur as i64 + 1, n as i64);
+            }
             let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, overlap);
-            (r.book_id.clone(), r.layout.anchor_at(r.scroll), info.percent, info.page, info.pages)
+            (r.book_id.clone(), r.layout.anchor_at(r.scroll), info.percent as i64, info.page as i64, info.pages as i64)
         }) else {
             return;
         };
@@ -439,7 +508,12 @@ impl App {
 
     fn current_chapter(&self) -> usize {
         match &self.reader {
-            Some(r) => r.layout.anchor_at(r.scroll).chapter,
+            Some(r) => {
+                if let Some(f) = &r.fixed {
+                    return f.page;
+                }
+                r.layout.anchor_at(r.scroll).chapter
+            }
             None => 0,
         }
     }
@@ -552,9 +626,12 @@ impl App {
                     self.import_paths(paths);
                 }
             }
-            Event::Timer(_) => {
+            Event::Timer(1) => {
                 self.toast = None;
                 self.toast_timer = false;
+            }
+            Event::Timer(_) => {
+                self.tick_anim();
             }
             Event::UpdateFound(_) => {
                 self.update_checking = false;
@@ -586,6 +663,7 @@ impl App {
                 }
             }
         }
+        self.sync_panel_anim();
     }
 
     fn pointer_down(&mut self, x: f32, y: f32) {
@@ -628,6 +706,9 @@ impl App {
             self.pressed = None;
         }
         if self.dragging {
+            self.anim_cancel(AnimKind::Reader);
+            self.anim_cancel(AnimKind::Library);
+            self.anim_cancel(AnimKind::Sheet);
             let delta = (y - dy) as f64;
             match self.drag_ctx {
                 ScrollCtx::Library => {
@@ -702,25 +783,137 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------- плавная прокрутка
+
+    fn anim_current(&self, kind: AnimKind) -> f64 {
+        match kind {
+            AnimKind::Reader => self.reader.as_ref().map(|r| r.scroll).unwrap_or(0.0),
+            AnimKind::Library => self.lib_scroll,
+            AnimKind::Sheet => self.sheet_scroll,
+        }
+    }
+
+    fn anim_clamp(&self, kind: AnimKind, v: f64) -> f64 {
+        let max = match kind {
+            AnimKind::Reader => self.max_scroll_reader(),
+            AnimKind::Library => self.lib_max_scroll,
+            AnimKind::Sheet => self.sheet_max_scroll,
+        };
+        v.clamp(0.0, max.max(0.0))
+    }
+
+    fn anim_apply(&mut self, kind: AnimKind, v: f64) {
+        match kind {
+            AnimKind::Reader => {
+                if let Some(r) = &mut self.reader {
+                    r.scroll = v;
+                }
+            }
+            AnimKind::Library => self.lib_scroll = v,
+            AnimKind::Sheet => self.sheet_scroll = v,
+        }
+    }
+
+    fn anim_start(&mut self, kind: AnimKind, to: f64, dur_ms: u32) {
+        let to = self.anim_clamp(kind, to);
+        let from = self.anim_current(kind);
+        self.anim = Some(ScrollAnim { kind, from, to, start: Instant::now(), dur_ms: dur_ms.max(1) });
+        self.ensure_anim_timer();
+    }
+
+    /// Колесо: накопительный глайд — новая цель = прежняя цель + дельта.
+    fn anim_glide(&mut self, kind: AnimKind, delta: f64) {
+        let base = match &self.anim {
+            Some(a) if a.kind == kind => a.to,
+            _ => self.anim_current(kind),
+        };
+        let from = self.anim_current(kind);
+        let to = self.anim_clamp(kind, base + delta);
+        self.anim = Some(ScrollAnim { kind, from, to, start: Instant::now(), dur_ms: 160 });
+        self.ensure_anim_timer();
+    }
+
+    fn anim_cancel(&mut self, kind: AnimKind) {
+        if let Some(a) = &self.anim {
+            if a.kind == kind {
+                self.anim = None;
+            }
+        }
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_timer_on {
+            platform::set_anim_timer(15);
+            self.anim_timer_on = true;
+        }
+    }
+
+    /// Кадр анимации: ease-out по времени для прокрутки, экспонента для шторки.
+    fn tick_anim(&mut self) {
+        let mut running = false;
+        if let Some(a) = self.anim {
+            let t = (a.start.elapsed().as_secs_f64() * 1000.0 / a.dur_ms as f64).min(1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            let v = self.anim_clamp(a.kind, a.from + (a.to - a.from) * e);
+            self.anim_apply(a.kind, v);
+            if a.kind == AnimKind::Reader {
+                self.clamp_scroll();
+            }
+            if t >= 1.0 {
+                self.anim = None;
+                if a.kind == AnimKind::Reader {
+                    self.persist_progress();
+                }
+            } else {
+                running = true;
+            }
+        }
+        // Шторка панели: плавное появление/скрытие.
+        if self.panel != Panel::None {
+            self.panel_shown = self.panel;
+        }
+        let target = if self.panel != Panel::None { 1.0f32 } else { 0.0 };
+        let diff = target - self.panel_anim;
+        if diff.abs() > 0.005 {
+            self.panel_anim += diff * 0.35;
+            if (self.panel_anim - target).abs() < 0.005 {
+                self.panel_anim = target;
+            } else {
+                running = true;
+            }
+        }
+        if !running {
+            platform::kill_anim_timer();
+            self.anim_timer_on = false;
+        }
+    }
+
+    /// Синхронизация слайда шторки после любого события (чтобы открытие анимировалось).
+    fn sync_panel_anim(&mut self) {
+        if self.panel != Panel::None {
+            self.panel_shown = self.panel;
+        }
+        let target = if self.panel != Panel::None { 1.0f32 } else { 0.0 };
+        if (self.panel_anim - target).abs() > 0.005 {
+            self.ensure_anim_timer();
+        }
+    }
+
     fn on_wheel(&mut self, notches: f64) {
         if self.confirm.is_some() {
             return;
         }
         match self.screen {
             Screen::Library => {
-                self.lib_scroll = (self.lib_scroll - notches * 90.0).clamp(0.0, self.lib_max_scroll);
+                self.anim_glide(AnimKind::Library, -notches * 90.0);
             }
             Screen::Reader => {
                 if self.panel != Panel::None {
-                    self.sheet_scroll = (self.sheet_scroll - notches * 72.0).clamp(0.0, self.sheet_max_scroll);
+                    self.anim_glide(AnimKind::Sheet, -notches * 72.0);
                 } else {
                     let s = &self.store.settings;
                     let line = s.font_size * s.line_height;
-                    if let Some(r) = &mut self.reader {
-                        r.scroll -= notches * line * 3.0;
-                    }
-                    self.clamp_scroll();
-                    self.persist_progress();
+                    self.anim_glide(AnimKind::Reader, -notches * line * 3.0);
                 }
             }
         }
@@ -881,17 +1074,11 @@ impl App {
             VK_UP => self.on_wheel(1.0),
             VK_DOWN => self.on_wheel(-1.0),
             VK_HOME => {
-                if let Some(r) = &mut self.reader {
-                    r.scroll = 0.0;
-                    self.persist_progress();
-                }
+                self.anim_start(AnimKind::Reader, 0.0, 220);
             }
             VK_END => {
                 let max = self.max_scroll_reader();
-                if let Some(r) = &mut self.reader {
-                    r.scroll = max;
-                    self.persist_progress();
-                }
+                self.anim_start(AnimKind::Reader, max, 220);
             }
             VK_ADD | VK_OEM_PLUS => self.do_action(Action::FontDelta(1)),
             VK_SUBTRACT | VK_OEM_MINUS => self.do_action(Action::FontDelta(-1)),
@@ -905,9 +1092,22 @@ impl App {
     }
 
     fn turn(&mut self, dir: i32) {
+        // PDF/DjVu: перелистывание на одну страницу документа — плавный скролл к странице.
+        if let Some(r) = &self.reader {
+            if let Some(f) = r.fixed.as_ref() {
+                let w = self.win_w as f32;
+                let cur = f.current_page_at(f.scroll, w);
+                let next = (cur as i64 + dir as i64).clamp(0, f.page_count() as i64 - 1) as usize;
+                if next != cur {
+                    let target = f.page_top(next, w) as f64;
+                    self.anim_start(AnimKind::Reader, target, 200);
+                }
+                return;
+            }
+        }
         let overlap = self.store.settings.overlap;
         let (_, _, ch) = self.reader_content_rect();
-        let Some(r) = &mut self.reader else { return };
+        let Some(r) = &self.reader else { return };
         let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, overlap);
         let next = if dir > 0 {
             if info.at_end {
@@ -921,8 +1121,8 @@ impl App {
             paging::prev_target(r.scroll, info.step)
         };
         if (next - r.scroll).abs() > 0.1 {
-            r.scroll = next;
-            self.persist_progress();
+            let target = r.layout.snap_scroll_to_line(next);
+            self.anim_start(AnimKind::Reader, target, 200);
         }
     }
 
@@ -991,7 +1191,12 @@ impl App {
     }
 
     pub fn open_book(&mut self, idx: usize) {
+        self.anim = None;
         let Some(rec) = self.store.books.get(idx).cloned() else { return };
+        if crate::store::is_paged_ext(&rec.format) {
+            self.open_paged_book(&rec);
+            return;
+        }
         let bytes = match self.store.read_book_bytes(&rec) {
             Ok(b) => b,
             Err(e) => {
@@ -1018,7 +1223,59 @@ impl App {
         self.need_save = true;
         // Освобождаем кэш обложек при входе в чтение, чтобы удерживать память в ~20–35 МБ.
         self.covers.clear();
-        self.reader = Some(Reader { book_id: rec.id, book, layout: doc, scroll });
+        self.reader = Some(Reader { book_id: rec.id, book, layout: doc, scroll, fixed: None });
+        self.screen = Screen::Reader;
+        self.panel = Panel::None;
+        self.sheet_scroll = 0.0;
+        self.toast = None;
+        self.confirm = None;
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.search_idx = 0;
+        self.active_footnote = None;
+        self.scrub_rect = None;
+        self.clamp_scroll();
+        self.persist_progress();
+    }
+
+    /// Открытие постраничного формата (PDF/DjVu): движок грузится динамически,
+    /// ошибка показывается тостом, читалка не открывается.
+    fn open_paged_book(&mut self, rec: &crate::store::BookRecord) {
+        let path = self.store.book_path(rec).to_string_lossy().into_owned();
+        let doc: Result<Box<dyn crate::fixed::PageDocument>, String> = if rec.format == "pdf" {
+            crate::pdf::PdfiumDoc::open(&path).map(|d| Box::new(d) as Box<dyn crate::fixed::PageDocument>)
+        } else {
+            crate::djvu::DjVuDoc::open(&path).map(|d| Box::new(d) as Box<dyn crate::fixed::PageDocument>)
+        };
+        let doc = match doc {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_toast(&e);
+                return;
+            }
+        };
+        let s = &self.store.settings;
+        let mut fixed = FixedPageReader::new(doc, s.pdf_zoom as f32, s.pdf_color_mode, s.pdf_auto_crop);
+        if let Some(p) = self.store.progress_of(&rec.id) {
+            fixed.scroll_to_page(p.anchor.chapter, self.win_w as f32);
+        }
+        let book = Book {
+            title: rec.title.clone(),
+            author: (!rec.author.is_empty()).then(|| rec.author.clone()),
+            language: String::new(),
+            format: rec.format.clone(),
+            chapters: Vec::new(),
+            cover: None,
+            notes: Vec::new(),
+        };
+        self.reader = Some(Reader {
+            book_id: rec.id.clone(),
+            book,
+            layout: DocLayout { lines: Vec::new(), height: 0, params: self.layout_params() },
+            scroll: fixed.scroll,
+            fixed: Some(fixed),
+        });
         self.screen = Screen::Reader;
         self.panel = Panel::None;
         self.sheet_scroll = 0.0;
@@ -1035,6 +1292,7 @@ impl App {
     }
 
     fn back_to_library(&mut self) {
+        self.anim = None;
         self.persist_progress();
         self.reader = None;
         self.panel = Panel::None;
@@ -1089,6 +1347,9 @@ impl App {
     /// Оценка оставшихся минут чтения по количеству оставшихся символов (~1100 симв/мин).
     pub fn remaining_minutes(&self) -> Option<i32> {
         let r = self.reader.as_ref()?;
+        if r.fixed.is_some() {
+            return None;
+        }
         let start = r.layout.top_line_index(r.scroll);
         let rem_chars: usize = r.layout.lines[start.min(r.layout.lines.len())..]
             .iter()
@@ -1108,10 +1369,20 @@ impl App {
             return;
         }
         if let Some(r) = &self.reader {
-            for (li, _) in r.layout.lines.iter().enumerate() {
-                let lt = r.layout.line_text(li).to_lowercase();
-                if lt.contains(&q) {
-                    self.search_hits.push(li);
+            if let Some(f) = &r.fixed {
+                for p in 0..f.page_count() {
+                    if let Some(t) = f.doc.page_text(p) {
+                        if t.to_lowercase().contains(&q) {
+                            self.search_hits.push(p);
+                        }
+                    }
+                }
+            } else {
+                for (li, _) in r.layout.lines.iter().enumerate() {
+                    let lt = r.layout.line_text(li).to_lowercase();
+                    if lt.contains(&q) {
+                        self.search_hits.push(li);
+                    }
                 }
             }
         }
@@ -1128,7 +1399,9 @@ impl App {
         self.search_idx = idx % len;
         let line_idx = self.search_hits[self.search_idx];
         if let Some(r) = &mut self.reader {
-            if let Some(line) = r.layout.lines.get(line_idx) {
+            if let Some(f) = r.fixed.as_mut() {
+                f.scroll_to_page(line_idx, self.win_w as f32);
+            } else if let Some(line) = r.layout.lines.get(line_idx) {
                 r.scroll = (line.y - 48).max(0) as f64;
             }
         }
@@ -1139,6 +1412,20 @@ impl App {
     fn add_bookmark(&mut self) {
         let (_, _, ch) = self.reader_content_rect();
         let Some(r) = &self.reader else { return };
+        if let Some(f) = &r.fixed {
+            let anchor = Anchor { chapter: f.page, block: 0, offset: 0 };
+            let n = f.page_count().max(1);
+            let percent = ((f.page + 1) as f64 * 100.0 / n as f64).round().min(100.0) as i64;
+            let quote = format!("Страница {} из {}", f.page + 1, n);
+            let id = r.book_id.clone();
+            if self.store.bookmarks_of(&id).iter().any(|m| m.anchor == anchor) {
+                self.set_toast("Закладка на этом месте уже есть");
+                return;
+            }
+            self.store.add_bookmark(&id, anchor, percent, quote);
+            self.set_toast("Закладка добавлена");
+            return;
+        }
         let idx = r.layout.top_line_index(r.scroll);
         let anchor = r.layout.anchor_at(r.scroll);
         let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, self.store.settings.overlap);
@@ -1160,7 +1447,11 @@ impl App {
 
     fn jump(&mut self, anchor: Anchor, from_panel: bool) {
         let Some(r) = &mut self.reader else { return };
-        r.scroll = r.layout.scroll_for_anchor(&anchor);
+        if let Some(f) = r.fixed.as_mut() {
+            f.scroll_to_page(anchor.chapter, self.win_w as f32);
+        } else {
+            r.scroll = r.layout.scroll_for_anchor(&anchor);
+        }
         self.clamp_scroll();
         if from_panel {
             self.panel = Panel::None;
@@ -1351,6 +1642,16 @@ impl App {
                 self.need_relayout = true;
                 self.need_save = true;
             }
+            Action::ToggleSingleBar => {
+                self.store.settings.single_bar = !self.store.settings.single_bar;
+                self.need_relayout = true;
+                self.need_save = true;
+            }
+            Action::ToggleFullWidth => {
+                self.store.settings.full_width = !self.store.settings.full_width;
+                self.need_relayout = true;
+                self.need_save = true;
+            }
             Action::SetRightZone(i) => {
                 if let Some(pct) = RIGHT_ZONES.get(i) {
                     self.store.settings.right_zone_pct = *pct;
@@ -1360,6 +1661,42 @@ impl App {
             Action::ToggleTouchScroll => {
                 self.store.settings.touch_scroll = !self.store.settings.touch_scroll;
                 self.need_save = true;
+            }
+            Action::PdfZoomIn | Action::PdfZoomOut => {
+                let step = if a == Action::PdfZoomIn { 0.25 } else { -0.25 };
+                let z = (self.store.settings.pdf_zoom + step).clamp(0.5, 4.0);
+                if (z - self.store.settings.pdf_zoom).abs() > 1e-6 {
+                    self.store.settings.pdf_zoom = z;
+                    self.need_save = true;
+                    if let Some(r) = self.reader.as_mut() {
+                        if let Some(f) = r.fixed.as_mut() {
+                            let page = f.page;
+                            f.zoom = z as f32;
+                            f.scroll_to_page(page, self.win_w as f32);
+                        }
+                    }
+                    self.clamp_scroll();
+                }
+            }
+            Action::SetPdfColorMode(m) => {
+                self.store.settings.pdf_color_mode = m.clamp(0, 2);
+                self.need_save = true;
+                if let Some(r) = self.reader.as_mut() {
+                    if let Some(f) = r.fixed.as_mut() {
+                        f.color_mode = crate::fixed::PageColorMode::from_u8(m);
+                        f.cache_clear();
+                    }
+                }
+            }
+            Action::TogglePdfAutoCrop => {
+                self.store.settings.pdf_auto_crop = !self.store.settings.pdf_auto_crop;
+                self.need_save = true;
+                if let Some(r) = self.reader.as_mut() {
+                    if let Some(f) = r.fixed.as_mut() {
+                        f.auto_crop = self.store.settings.pdf_auto_crop;
+                        f.cache_clear();
+                    }
+                }
             }
             Action::ToggleConfirmExit => {
                 self.store.settings.confirm_exit = !self.store.settings.confirm_exit;
