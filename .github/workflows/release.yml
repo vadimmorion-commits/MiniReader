@@ -29,10 +29,15 @@ jobs:
       - name: Build release (offline vendor)
         run: cargo build --release --locked
         working-directory: .
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          ./installer/build-installer.ps1
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/minireader.exe dist/minireader.exe
           Copy-Item README.md dist/README.md
       - name: Create release
@@ -41,5 +46,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          if (gh release view $tag 2>$null) { gh release upload $tag dist/minireader.exe dist/README.md --clobber; gh release edit $tag --notes-file release-notes.md }
-          else { gh release create $tag dist/minireader.exe dist/README.md --title "MiniReader $tag" --notes-file release-notes.md }
+          if (gh release view $tag 2>$null) { gh release upload $tag dist/minireader.exe dist/Setup-MiniReader-*.exe dist/README.md --clobber; gh release edit $tag --notes-file release-notes.md }
+          else { gh release create $tag dist/minireader.exe dist/Setup-MiniReader-*.exe dist/README.md --title "MiniReader $tag" --notes-file release-notes.md }

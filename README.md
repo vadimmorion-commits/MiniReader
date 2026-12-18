@@ -18,9 +18,10 @@
 
 ### Установщик
 
-`powershell -File installer\build-installer.ps1` собирает `dist\MiniReader-Setup-X.Y.Z.exe` (нужен Inno Setup 6:
-`winget install JRSoftware.InnoSetup`; `pdfium.dll` берётся из `target\release` или `installer\deps`,
-опционально `installer\deps\libdjvulibre.dll`). Установка — на пользователя, без администратора, с ярлыками.
+`powershell -File installer\build-installer.ps1` собирает `dist\Setup-MiniReader-X.Y.Z.exe` (нужен Inno Setup 6:
+`winget install JRSoftware.InnoSetup`; `pdfium.dll` лежит в репозитории (`third_party/pdfium`),
+опционально `installer\deps\libdjvulibre.dll`). Установка — на пользователя, без администратора, с ярлыками. Тот же установщик workflow
+выкладывает в релиз вместе с `minireader.exe`.
 
 ### Выпуск новой версии
 

@@ -15,6 +15,7 @@ pub mod paging;
 pub mod djvu;
 pub mod pdf;
 pub mod platform;
+pub mod qr;
 pub mod render;
 pub mod selection;
 pub mod settings;

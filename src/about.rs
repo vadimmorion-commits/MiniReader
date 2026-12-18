@@ -19,6 +19,9 @@ pub struct Line {
 }
 
 /// Записи истории: `(версия, дата, пункты)`, новые сверху.
+/// Страница скачивания последней версии (для QR-кода и кнопки «Копировать ссылку»).
+pub const SHARE_URL: &str = "https://github.com/vadimmorion-commits/MiniReader/releases/latest";
+
 pub fn releases(src: &str) -> Vec<(String, String, Vec<String>)> {
     let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
     for raw in src.lines() {

@@ -18,7 +18,8 @@ DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\minireader.exe
 SetupIconFile=..\icon\minireader-icon.ico
 OutputDir=..\dist
-OutputBaseFilename=MiniReader-Setup-{#AppVersion}
+; Имя не должно начинаться с «minireader»: автообновление ищет в релизе именно minireader*.exe.
+OutputBaseFilename=Setup-MiniReader-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

@@ -2287,6 +2287,7 @@ impl App {
             Head(String),
             Sub(String),
             Text(Vec<String>, bool),
+            Qr,
         }
         let ver = crate::update::current_version();
         let mut items: Vec<It> = vec![It::Title(format!("MiniReader {ver}"))];
@@ -2315,8 +2316,17 @@ impl App {
         for l in crate::about::help() {
             items.push(It::Text(wrap_text(body, &l.text, tw - 18), true));
         }
+        items.push(It::Head("Поделиться приложением".to_string()));
+        items.push(It::Text(wrap_text(body, "Наведите камеру на QR-код, чтобы открыть страницу скачивания последней версии, или скопируйте ссылку.", tw), false));
+        items.push(It::Qr);
+        items.push(It::Button("Копировать ссылку".to_string(), Action::CopyShareLink, false));
 
         let line_h = 21;
+        let qr = crate::qr::encode(crate::about::SHARE_URL);
+        let qr_mod = 6;
+        let qr_quiet = 4;
+        let qr_side = qr.as_ref().map_or(0, |q| (q.size as i32 + 2 * qr_quiet) * qr_mod);
+        let qr_total = qr_side + 14;
         let height_of = |it: &It| -> i32 {
             match it {
                 It::Title(_) => 40,
@@ -2325,6 +2335,7 @@ impl App {
                 It::Head(_) => 46,
                 It::Sub(_) => 30,
                 It::Text(lines, _) => lines.len() as i32 * line_h + 6,
+                It::Qr => qr_total,
             }
         };
         let total: i32 = items.iter().map(&height_of).sum::<i32>() + 12;
@@ -2368,7 +2379,22 @@ impl App {
                             if *bullet && i == 0 {
                                 p.circle_fill(x + 5, ly + line_h / 2, 2, pal.accent);
                             }
-                            p.text_box(ln, x + 18, ly, tw - 18, line_h, body, pal.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                            let tx = if *bullet { x + 18 } else { x };
+                            p.text_box(ln, tx, ly, tw - (tx - x), line_h, body, pal.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                        }
+                    }
+                    It::Qr => {
+                        // Белая подложка и чёрные модули независимо от темы — так код читается камерой.
+                        if let Some(q) = &qr {
+                            let (qx, qy) = (x, y + 4);
+                            p.fill_rect(qx, qy, qr_side, qr_side, 0xFFFFFF);
+                            for my in 0..q.size {
+                                for mx in 0..q.size {
+                                    if q.dark(mx, my) {
+                                        p.fill_rect(qx + (mx as i32 + qr_quiet) * qr_mod, qy + (my as i32 + qr_quiet) * qr_mod, qr_mod, qr_mod, 0x000000);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

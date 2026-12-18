@@ -115,6 +115,7 @@ pub enum Action {
     ToggleSelectText,
     CopySelection,
     ClearSelection,
+    CopyShareLink,
     TogglePdfSpread,
     OpenAbout,
 }
@@ -1968,6 +1969,13 @@ impl App {
                     if djvu {
                         self.set_toast("Для этого документа (DjVu) выделение пока недоступно");
                     }
+                }
+            }
+            Action::CopyShareLink => {
+                if platform::set_clipboard_text(crate::about::SHARE_URL) {
+                    self.set_toast("Ссылка на скачивание скопирована");
+                } else {
+                    self.set_toast("Не удалось записать в буфер обмена");
                 }
             }
             Action::CopySelection => self.copy_selection(),

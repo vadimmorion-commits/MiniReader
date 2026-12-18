@@ -144,7 +144,7 @@ pub fn check() -> Option<UpdateInfo> {
     for a in assets {
         let name = a.str_or("name", "");
         let lower = name.to_lowercase();
-        if lower.starts_with("minireader") && lower.ends_with(".exe") {
+        if lower.starts_with("minireader") && lower.ends_with(".exe") && !lower.contains("setup") {
             if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
                 url = Some(u.to_string());
                 size = a.get("size").and_then(|v| v.as_f64()).map(|v| v as u64).unwrap_or(0);
