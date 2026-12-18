@@ -885,6 +885,22 @@ impl App {
     // ------------------------------------------------------------ библиотека
 
     fn paint_library(&mut self, p: &Painter, pal: &Palette, tok: UiTokens) {
+        if self.try_restore_sheet_bg(p, pal, tok) {
+            return;
+        }
+        self.paint_library_content(p, pal, tok);
+        if self.panel != Panel::None {
+            // Шторка настроек поверх библиотеки; кнопки библиотеки под ней не нажимаются.
+            let base = self.hits.len();
+            let info = PageInfo { step: 0.0, max: 0.0, page: 0, pages: 0, percent: 0, at_start: true, at_end: true };
+            self.paint_sheet(p, pal, tok, &info);
+            self.hits.drain(..base);
+        } else {
+            self.sheet_seen = Panel::None;
+        }
+    }
+
+    fn paint_library_content(&mut self, p: &Painter, pal: &Palette, tok: UiTokens) {
         let (w, h) = (self.win_w, self.win_h);
         let max_content_w = 1120.min(w - tok.pad * 2);
         let left_x = (w - max_content_w) / 2;
@@ -911,9 +927,10 @@ impl App {
             .last_book
             .as_ref()
             .and_then(|id| self.store.books.iter().position(|b| &b.id == id));
+        let gear_x = fs_x - 10 - fs_w;
         let cont_w = if tok.narrow { 92 } else { 150 };
-        let cont_x = fs_x - 10 - cont_w;
-        let left_btn_x = if last_idx.is_some() { cont_x } else { fs_x };
+        let cont_x = gear_x - 10 - cont_w;
+        let left_btn_x = if last_idx.is_some() { cont_x } else { gear_x };
         let seg_x = left_btn_x - seg_total_w - 10;
         let seg_y = (header_h - seg_h) / 2;
         let show_seg = seg_x > left_x + 150;
@@ -986,6 +1003,17 @@ impl App {
             p.round_rect(fs_x, by, fs_w, btn_h, tok.radius_btn, fbg);
             draw_icon(p, Icon::Fullscreen, fs_x + (fs_w - tok.icon_sm) / 2, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, ffg);
             self.hit(fs_x, by, fs_w, btn_h, tok.radius_btn, Action::ToggleFullscreen);
+        }
+        // Настройки доступны и из библиотеки.
+        {
+            let (gbg, gfg) = if self.panel == Panel::Settings {
+                (pal.accent, pal.on_accent)
+            } else {
+                self.btn_fill(pal, gear_x, by, fs_w, btn_h, false, true)
+            };
+            p.round_rect(gear_x, by, fs_w, btn_h, tok.radius_btn, gbg);
+            draw_icon(p, Icon::Settings, gear_x + (fs_w - tok.icon_sm) / 2, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, gfg);
+            self.hit(gear_x, by, fs_w, btn_h, tok.radius_btn, Action::OpenPanel(Panel::Settings));
         }
         // «Продолжить» — вернуться к последней открытой книге.
         if let Some(i) = last_idx {
@@ -1606,7 +1634,52 @@ impl App {
 
     // ------------------------------------------------------------ читалка
 
+    /// Ключ кадра под шторкой: пока он не меняется, читалка за шторкой не перерисовывается.
+    fn sheet_bg_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (self.panel as u8, (self.screen == Screen::Library), self.win_w, self.win_h, self.scale.to_bits(), self.bg_gen, self.fullscreen, self.search_open).hash(&mut hs);
+        (self.lib_scroll.to_bits(), self.store.books.len()).hash(&mut hs);
+        self.effective_theme().hash(&mut hs);
+        self.store.settings.theme_shade.hash(&mut hs);
+        if let Some(r) = &self.reader {
+            r.scroll.to_bits().hash(&mut hs);
+            r.layout.id.hash(&mut hs);
+            if r.fixed.is_some() {
+                // Страницы PDF дорисовываются фоном: обновляем подложку раз в ~0,7 с.
+                (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() / 700) as u64).hash(&mut hs);
+            }
+        }
+        hs.finish()
+    }
+
+    /// Шторка открыта и появилась полностью: возвращаем готовый кадр под ней и рисуем только шторку.
+    fn try_restore_sheet_bg(&mut self, p: &Painter, pal: &Palette, tok: UiTokens) -> bool {
+        self.bg_restored = false;
+        if self.panel == Panel::None || self.sheet_seen != self.panel || self.sheet_t0.elapsed().as_millis() < 240 {
+            return false;
+        }
+        let key = self.sheet_bg_key();
+        if !matches!(&self.bg_cache, Some((k, _)) if *k == key) || !p.snap_restore(0, 0, self.win_w, self.win_h) {
+            return false;
+        }
+        if let Some((_, hits)) = &self.bg_cache {
+            self.hits = hits.clone();
+        }
+        self.bg_restored = true;
+        let info = PageInfo { step: 0.0, max: 0.0, page: 0, pages: 0, percent: 0, at_start: true, at_end: true };
+        let base = self.hits.len();
+        self.paint_sheet(p, pal, tok, &info);
+        if self.screen == Screen::Library {
+            self.hits.drain(..base);
+        }
+        true
+    }
+
     fn paint_reader(&mut self, p: &Painter, pal: &Palette, tok: UiTokens) {
+        if self.try_restore_sheet_bg(p, pal, tok) {
+            return;
+        }
         let (w, h) = (self.win_w, self.win_h);
         let (ctop, cbottom, ch) = self.reader_content_rect();
         let extra_spacing = self.store.settings.letter_spacing.round() as i32;
@@ -1726,16 +1799,6 @@ impl App {
                     }
                 }
             });
-            // В покое верхняя строка не должна выглядеть «обрезком» под шапкой.
-            if !self.is_scrolling() {
-                let top_idx = layout.top_line_index(reader.scroll);
-                if let Some(l) = layout.lines.get(top_idx) {
-                    if (l.y as f64) < reader.scroll - 0.5 {
-                        let cut = ((l.y + l.h) as f64 - reader.scroll).ceil() as i32;
-                        p.fill_rect(0, ctop, w, cut.clamp(0, ch), pal.bg);
-                    }
-                }
-            }
             // Хит-зоны сносок только для видимых строк (без рисования).
             if !notes.is_empty() {
                 let y_off = ctop - reader.scroll.round() as i32;
@@ -1891,12 +1954,14 @@ impl App {
             }
             self.hit(10, by, back_w, btn_h, tok.radius_btn, Action::BackToLibrary);
 
+            // Ширина кнопки с подписью: отступ, значок, текст (жирным, на случай активной кнопки), отступ.
+            let lw = |label: &str| -> i32 { 10 + tok.icon_sm + 8 + platform::measure_text(sans(14, true), label) + 12 };
             let right_specs: [(&str, Icon, i32, Option<Panel>, Action); 5] = [
                 ("", Icon::Search, btn_h, None, Action::ToggleBookSearch),
                 ("", Icon::BookmarkAdd, btn_h, None, Action::AddBookmark),
-                ("Закладки", Icon::Bookmarks, if icon_only { btn_h } else if tok.mouse { 96 } else { 110 }, Some(Panel::Bookmarks), Action::OpenPanel(Panel::Bookmarks)),
-                ("Оглавление", Icon::Toc, if icon_only { btn_h } else if tok.mouse { 108 } else { 122 }, Some(Panel::Toc), Action::OpenPanel(Panel::Toc)),
-                ("Настройки", Icon::Settings, if icon_only { btn_h } else if tok.mouse { 102 } else { 114 }, Some(Panel::Settings), Action::OpenPanel(Panel::Settings)),
+                ("Закладки", Icon::Bookmarks, if icon_only { btn_h } else { lw("Закладки") }, Some(Panel::Bookmarks), Action::OpenPanel(Panel::Bookmarks)),
+                ("Оглавление", Icon::Toc, if icon_only { btn_h } else { lw("Оглавление") }, Some(Panel::Toc), Action::OpenPanel(Panel::Toc)),
+                ("Настройки", Icon::Settings, if icon_only { btn_h } else { lw("Настройки") }, Some(Panel::Settings), Action::OpenPanel(Panel::Settings)),
             ];
             let gap = 6;
             let fs_w = btn_h;
@@ -1932,9 +1997,9 @@ impl App {
                     draw_icon(p, icon, bx + 10, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, fg);
                     p.text_box(
                         label,
-                        bx + 10 + tok.icon_sm + 6,
+                        bx + 10 + tok.icon_sm + 8,
                         by,
-                        bw - 16 - tok.icon_sm,
+                        bw - 22 - tok.icon_sm,
                         btn_h,
                         sans(14, active),
                         fg,
@@ -2180,11 +2245,18 @@ impl App {
         }
         let t = (self.sheet_t0.elapsed().as_secs_f32() / 0.22).min(1.0);
         let slide = ((1.0 - t).powi(3) * 36.0).round() as i32;
-        p.scrim(0, if self.bar_at_bottom() { 0 } else { tok.top_h }, w, h - if self.bar_at_bottom() { 0 } else { tok.top_h }, pal.overlay, (90.0 * (1.0 - (1.0 - t).powi(3))) as u8);
-        let sheet_top = if self.bar_at_bottom() { 0 } else { tok.top_h };
+        if !self.bg_restored {
+            let top = if self.screen == Screen::Library || self.bar_at_bottom() { 0 } else { tok.top_h };
+            p.scrim(0, top, w, h - top, pal.overlay, (90.0 * (1.0 - (1.0 - t).powi(3))) as u8);
+            if t >= 1.0 && self.panel != Panel::None && self.sheet_seen == self.panel && self.sheet_t0.elapsed().as_millis() >= 240 {
+                p.snap_save(0, 0, w, h);
+                self.bg_cache = Some((self.sheet_bg_key(), self.hits.clone()));
+            }
+        }
+        let sheet_top = if self.screen == Screen::Library || self.bar_at_bottom() { 0 } else { tok.top_h };
         let sy = sheet_top + 8 + slide;
         let sw = max_sw;
-        let sh = h - sheet_top - tok.bottom_h - 16;
+        let sh = h - sheet_top - if self.screen == Screen::Library { 0 } else { tok.bottom_h } - 16;
         if sh < 90 {
             return;
         }
@@ -2717,7 +2789,8 @@ impl App {
             }
         };
 
-        let content_h: f64 = rows.iter().map(|(_, k)| row_height_of(*k) as f64).sum::<f64>() + 8.0;
+        let has_book = self.reader.is_some();
+        let content_h: f64 = rows.iter().filter(|(_, k)| *k != 13 || has_book).map(|(_, k)| row_height_of(*k) as f64).sum::<f64>() + 8.0;
         self.sheet_max_scroll = (content_h - rows_h as f64).max(0.0);
         self.sheet_scroll = self.sheet_scroll.clamp(0.0, self.sheet_max_scroll);
 
@@ -2729,6 +2802,9 @@ impl App {
         let mut ry = rows_top - self.sheet_scroll.round() as i32;
 
         for (label, kind) in rows {
+            if kind == 13 && self.reader.is_none() {
+                continue; // «Закрыть книгу» — только когда книга открыта
+            }
             let rh = row_height_of(kind);
             if ry + rh >= rows_top && ry <= rows_top + rows_h {
                 let visible = ry >= rows_top && ry + rh <= rows_top + rows_h;

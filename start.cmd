@@ -1,9 +1,12 @@
 @echo off
-rem MiniReader (Rust, Win32) — двойной клик для запуска нативного приложения.
-rem Если бинарника нет, он собирается локально через cargo (vendored-зависимости, без интернета).
+rem MiniReader (Rust, Win32) — двойной клик: пересобирает (если были правки) и запускает.
+rem Закройте запущенный MiniReader перед запуском, иначе exe занят и новая сборка не запишется.
 cd /d "%~dp0"
-if not exist target\release\minireader.exe (
-  echo Первая сборка может занять около минуты...
-  cargo build --release
+cargo build --release --offline
+if errorlevel 1 (
+  echo Сборка не удалась. Закройте MiniReader и запустите снова.
+  pause
+  exit /b 1
 )
+if not exist target\release\pdfium.dll copy /y third_party\pdfium\pdfium.dll target\release\pdfium.dll >nul
 start "" target\release\minireader.exe

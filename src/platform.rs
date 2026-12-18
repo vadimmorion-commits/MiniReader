@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontResourceExW, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, ReleaseDC,
+    CreateCompatibleBitmap, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, ReleaseDC,
     AlphaBlend, BLENDFUNCTION, GetClipBox, GetCharWidth32W, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LPtoDP, InvalidateRect, LineTo, MoveToEx, RestoreDC,
     SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetMapMode, SetStretchBltMode, SetTextCharacterExtra, SetTextColor,
     SetViewportExtEx, SetViewportOrgEx, SetTextAlign, TA_BASELINE, TA_LEFT, StretchBlt, SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
@@ -117,6 +117,8 @@ fn is_touch_event() -> bool {
 // ---------------------------------------------------------------- шрифты
 
 thread_local! {
+    /// Снимок экрана под шторкой: (DC, битмап, ширина, высота).
+    static BG_SNAP: RefCell<(isize, isize, i32, i32)> = RefCell::new((0, 0, 0, 0));
     static FONTS: RefCell<HashMap<FontKey, usize>> = RefCell::new(HashMap::new());
     static METRICS_CACHE: RefCell<HashMap<FontKey, (i32, i32)>> = RefCell::new(HashMap::new());
     static CHAR_CACHE: RefCell<HashMap<u64, i32, BuildHasherDefault<IdentityHasher>>> = RefCell::new(HashMap::default());
@@ -734,6 +736,61 @@ impl Painter {
         let s = self.scale;
         let rr = r as f32 * s;
         self.aa_round_shape(cx as f32 * s - rr, cy as f32 * s - rr, rr * 2.0, rr * 2.0, rr, Some(color & 0xffffff), None);
+    }
+
+    /// Запоминает прямоугольник (логические px) обратного буфера в отдельный битмап.
+    pub fn snap_save(&self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let mut pts = [POINT { x, y }, POINT { x: x + w, y: y + h }];
+            LPtoDP(self.hdc, pts.as_mut_ptr(), 2);
+            let (dx, dy, dw, dh) = (pts[0].x, pts[0].y, pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+            if dw <= 0 || dh <= 0 {
+                return;
+            }
+            BG_SNAP.with(|c| {
+                let mut st = c.borrow_mut();
+                if st.0 == 0 {
+                    st.0 = CreateCompatibleDC(self.hdc) as isize;
+                }
+                if st.1 == 0 || st.2 != dw || st.3 != dh {
+                    if st.1 != 0 {
+                        DeleteObject(st.1 as _);
+                    }
+                    st.1 = CreateCompatibleBitmap(self.hdc, dw, dh) as isize;
+                    st.2 = dw;
+                    st.3 = dh;
+                    SelectObject(st.0 as _, st.1 as _);
+                }
+                let saved = SaveDC(self.hdc);
+                SetMapMode(self.hdc, MM_TEXT);
+                SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+                SelectClipRgn(self.hdc, ptr::null_mut());
+                BitBlt(st.0 as _, 0, 0, dw, dh, self.hdc, dx, dy, SRCCOPY);
+                RestoreDC(self.hdc, saved);
+            });
+        }
+    }
+
+    /// Возвращает ранее сохранённый прямоугольник на место; `false`, если снимка нет или размер другой.
+    pub fn snap_restore(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        unsafe {
+            let mut pts = [POINT { x, y }, POINT { x: x + w, y: y + h }];
+            LPtoDP(self.hdc, pts.as_mut_ptr(), 2);
+            let (dx, dy, dw, dh) = (pts[0].x, pts[0].y, pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+            BG_SNAP.with(|c| {
+                let st = c.borrow();
+                if st.0 == 0 || st.1 == 0 || st.2 != dw || st.3 != dh {
+                    return false;
+                }
+                let saved = SaveDC(self.hdc);
+                SetMapMode(self.hdc, MM_TEXT);
+                SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+                SelectClipRgn(self.hdc, ptr::null_mut());
+                BitBlt(self.hdc, dx, dy, dw, dh, st.0 as _, 0, 0, SRCCOPY);
+                RestoreDC(self.hdc, saved);
+                true
+            })
+        }
     }
 
     pub fn push_clip(&self, x: i32, y: i32, w: i32, h: i32) -> i32 {

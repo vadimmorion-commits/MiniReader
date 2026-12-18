@@ -121,6 +121,7 @@ pub enum Action {
     OpenAbout,
 }
 
+#[derive(Clone)]
 pub struct Hit {
     pub rect: (i32, i32, i32, i32),
     pub action: Action,
@@ -222,6 +223,10 @@ pub struct App {
     pub auto_mouse_active: bool,
     /// Когда в последний раз было касание пальцем: «мышиные» события сразу после него — эхо касания.
     last_touch_at: Option<Instant>,
+    /// Готовый кадр под открытой шторкой (читалка + затемнение): листание настроек не перерисовывает его.
+    pub bg_cache: Option<(u64, Vec<Hit>)>,
+    pub bg_gen: u64,
+    pub bg_restored: bool,
 
     /// Найденное обновление (если есть).
     pub update: Option<crate::update::UpdateInfo>,
@@ -346,6 +351,9 @@ impl App {
             pressed: None,
             auto_mouse_active: false,
             last_touch_at: None,
+            bg_cache: None,
+            bg_gen: 0,
+            bg_restored: false,
             update: None,
             update_banner_dismissed: false,
             update_manual: false,
@@ -420,10 +428,12 @@ impl App {
     }
 
     pub fn reader_content_rect(&self) -> (i32, i32, i32) {
-        let show_top = (self.store.settings.single_bar && !self.bar_at_bottom())
-            || self.store.settings.panels
-            || self.store.settings.zones == "buttons"
-            || self.mouse_mode();
+        // Единая панель внизу: сверху ничего не рисуется, место не резервируем.
+        let show_top = if self.store.settings.single_bar {
+            !self.bar_at_bottom()
+        } else {
+            self.store.settings.panels || self.store.settings.zones == "buttons" || self.mouse_mode()
+        };
         let top_h = if show_top { self.top_bar_h() } else { 12 };
         content_rect_with_bars(self.win_h, self.store.settings.pad_v, top_h, self.bottom_bar_h())
     }
@@ -983,12 +993,12 @@ impl App {
         };
         if self.confirm.is_some() {
             self.drag_ctx = ScrollCtx::None;
-        } else if self.screen == Screen::Library {
-            self.drag_ctx = ScrollCtx::Library;
-            self.drag_start_scroll = self.lib_scroll;
         } else if self.panel != Panel::None {
             self.drag_ctx = ScrollCtx::Sheet;
             self.drag_start_scroll = self.sheet_scroll;
+        } else if self.screen == Screen::Library {
+            self.drag_ctx = ScrollCtx::Library;
+            self.drag_start_scroll = self.lib_scroll;
         } else if self.hit_scrub(x, y) {
             self.drag_ctx = ScrollCtx::Scrub;
             self.scrub_to_x(x);
@@ -1130,7 +1140,7 @@ impl App {
             self.lib_search_focused = false;
         }
         // Клик вне шторки закрывает открытую панель.
-        if self.screen == Screen::Reader && self.panel != Panel::None && self.confirm.is_none() {
+        if self.panel != Panel::None && self.confirm.is_none() {
             self.panel = Panel::None;
             return;
         }
@@ -1208,22 +1218,8 @@ impl App {
     }
 
     /// Нужны ли кадры по вертикальной синхронизации (идёт анимация прокрутки).
-    /// Куда доехать, когда движение закончилось на середине строки (иначе верхняя строка обрезана).
-    fn settle_target(&self) -> Option<f64> {
-        if self.anim.is_some() || self.dragging || self.down.is_some() || self.screen != Screen::Reader {
-            return None;
-        }
-        let r = self.reader.as_ref()?;
-        if r.fixed.is_some() {
-            return None;
-        }
-        let t = r.layout.snap_scroll_to_line(r.scroll);
-        ((r.scroll - t) > 0.5).then_some(t)
-    }
-
     pub fn wants_frame(&self) -> bool {
-        self.settle_target().is_some()
-            || self.anim.is_some()
+        self.anim.is_some()
             || self.longpress.is_some()
             || (self.confirm.is_some() && self.confirm_seen && self.confirm_t0.elapsed().as_millis() < 200)
             || (self.panel != Panel::None && self.sheet_seen == self.panel && self.sheet_t0.elapsed().as_millis() < 240)
@@ -1238,9 +1234,6 @@ impl App {
     /// после жеста пальцем — инерция с затуханием.
     fn tick_anim(&mut self) {
         self.check_longpress();
-        if let Some(t) = self.settle_target() {
-            self.anim_start(AnimKind::Reader, t, 110);
-        }
         let Some(a) = self.anim else { return };
         let now = Instant::now();
         let dt_ms = now.duration_since(a.start).as_secs_f64() * 1000.0;
@@ -1306,13 +1299,16 @@ impl App {
         if self.confirm.is_some() {
             return;
         }
+        if self.panel != Panel::None {
+            self.anim_glide(AnimKind::Sheet, -notches * 72.0);
+            return;
+        }
         match self.screen {
             Screen::Library => {
                 self.anim_glide(AnimKind::Library, -notches * 90.0);
             }
             Screen::Reader => {
-                if self.panel != Panel::None {
-                    self.anim_glide(AnimKind::Sheet, -notches * 72.0);
+                if false {
                 } else {
                     let s = &self.store.settings;
                     let line = s.font_size * s.line_height;
@@ -1392,7 +1388,7 @@ impl App {
         }
 
         // 2. Открытая шторка: изолируем фокус, не листаем книгу на фоне.
-        if self.screen == Screen::Reader && self.panel != Panel::None {
+        if self.panel != Panel::None {
             match vk {
                 VK_ESCAPE => self.do_action(Action::ClosePanel),
                 VK_UP => self.on_wheel(1.2),
@@ -1958,6 +1954,7 @@ impl App {
     }
 
     pub fn do_action(&mut self, a: Action) {
+        self.bg_gen = self.bg_gen.wrapping_add(1);
         match a {
             Action::AddBook => {
                 if let Some(path) = platform::pick_book_file() {

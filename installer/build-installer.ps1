@@ -11,7 +11,9 @@ $pdfium = @("$root\installer\deps\pdfium.dll", "$root\third_party\pdfium\pdfium.
 if (-not $pdfium) { throw 'pdfium.dll не найден (third_party\pdfium)' }
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Inno Setup 6 не найден' }
-$args = @("/DAppVersion=$ver", "/DPdfiumDll=$pdfium")
+$tdir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root\target" }
+$exe = "$tdir\release\minireader.exe"
+$args = @("/DAppVersion=$ver", "/DPdfiumDll=$pdfium", "/DExePath=$exe")
 $djvu = "$root\installer\deps\libdjvulibre.dll"
 if (Test-Path $djvu) { $args += "/DDjvuDll=$djvu" }
 & $iscc @args "$root\installer\minireader.iss"
