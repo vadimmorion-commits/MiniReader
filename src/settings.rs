@@ -131,6 +131,8 @@ pub struct Settings {
     pub pdf_zoom: f64,
     /// Автообрезка белых полей страниц PDF/DjVu.
     pub pdf_auto_crop: bool,
+    /// true — «Страница целиком» (pdfZoomMode = fit_page), false — «По ширине» (fit_width).
+    pub pdf_fit_page: bool,
 }
 
 impl Default for Settings {
@@ -138,7 +140,7 @@ impl Default for Settings {
         Settings {
             font_size: 24.0,
             line_height: 1.6,
-            measure: 38.0,
+            measure: 52.0,
             font: "serif".into(),
             theme: "paper".into(),
             theme_shade: 0,
@@ -166,6 +168,7 @@ impl Default for Settings {
             pdf_color_mode: 0,
             pdf_zoom: 1.0,
             pdf_auto_crop: true,
+            pdf_fit_page: false,
         }
     }
 }
@@ -214,7 +217,11 @@ impl Settings {
         Settings {
             font_size: clamp_num(raw.get("fontSize").and_then(|v| v.as_f64()), FONT_SIZE_RANGE, d.font_size).round(),
             line_height: round2(clamp_num(raw.get("lineHeight").and_then(|v| v.as_f64()), LINE_HEIGHT_RANGE, d.line_height)),
-            measure: clamp_num(raw.get("measure").and_then(|v| v.as_f64()), MEASURE_RANGE, d.measure).round(),
+            // Старое значение по умолчанию (38) давало слишком узкую колонку — поднимаем до 52.
+            measure: {
+                let m = clamp_num(raw.get("measure").and_then(|v| v.as_f64()), MEASURE_RANGE, d.measure).round();
+                if m == 38.0 { 52.0 } else { m }
+            },
             font: if is_valid_font(&font) { font } else { d.font },
             theme: if THEMES.iter().any(|(id, _, _)| *id == theme) { theme } else { d.theme },
             theme_shade,
@@ -258,6 +265,7 @@ impl Settings {
             pdf_color_mode: clamp_num(raw.get("pdfColorMode").and_then(|v| v.as_f64()), (0.0, 2.0), d.pdf_color_mode as f64).round() as u8,
             pdf_zoom: round2(clamp_num(raw.get("pdfZoom").and_then(|v| v.as_f64()), (0.5, 4.0), d.pdf_zoom)),
             pdf_auto_crop: raw.get("pdfAutoCrop").and_then(|v| v.as_bool()).unwrap_or(d.pdf_auto_crop),
+            pdf_fit_page: raw.get("pdfZoomMode").and_then(|v| v.as_str()).map_or(d.pdf_fit_page, |m| m == "fit_page"),
         }
     }
 
@@ -294,6 +302,7 @@ impl Settings {
             ("pdfColorMode".into(), num(self.pdf_color_mode as f64)),
             ("pdfZoom".into(), num(self.pdf_zoom)),
             ("pdfAutoCrop".into(), Json::Bool(self.pdf_auto_crop)),
+            ("pdfZoomMode".into(), s(if self.pdf_fit_page { "fit_page" } else { "fit_width" })),
         ])
     }
 }

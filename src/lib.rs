@@ -9,6 +9,7 @@ pub mod inflate;
 pub mod json;
 pub mod layout;
 pub mod model;
+pub mod canvas;
 pub mod paging;
 pub mod djvu;
 pub mod pdf;

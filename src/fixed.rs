@@ -1,6 +1,21 @@
-// Постраничные форматы (PDF, DjVu): общий трейт движка и просмотрщик
-// с непрерывной вертикальной прокруткой, кэшем отрендеренных страниц,
-// режимами масштаба/цвета и автообрезкой полей.
+// Постраничные форматы (PDF, DjVu): общий трейт движка и просмотрщик с непрерывной
+// вертикальной прокруткой.
+//
+// Как это работает (почему быстро и без «пустоты»):
+//  * один фоновый поток рендера с приоритетной очередью: UI каждый кадр заново говорит,
+//    какие страницы нужны сейчас (видимые → ближайшие), устаревшие задания отбрасываются;
+//  * сначала рисуется маленькое превью страницы (миллисекунды) — оно сразу показывается
+//    растянутым, затем подменяется чётким рендером;
+//  * рендер выполняется ровно в физический размер экрана и сразу превращается в DIB-секцию
+//    (в фоновом потоке), поэтому кадр — это обычный BitBlt без масштабирования и копирования;
+//  * автообрезка полей — общая для документа (по превью первых страниц), с пересчётом
+//    позиции прокрутки, чтобы страница не «прыгала».
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::platform::{Bitmap, BitmapRef};
 
 #[derive(Clone, Debug)]
 pub struct PageOutlineItem {
@@ -9,7 +24,7 @@ pub struct PageOutlineItem {
     pub page: usize,
 }
 
-/// Отрендеренная страница: пиксели BGRA (порядок байт как в GDI+ PixelFormat32bppARGB).
+/// Отрендеренная страница: пиксели BGRA (порядок байт как в GDI).
 pub struct RenderedPage {
     pub w: i32,
     pub h: i32,
@@ -17,18 +32,66 @@ pub struct RenderedPage {
 }
 
 /// Движок постраничного формата (pdfium / djvulibre), загружаемый динамически.
-pub trait PageDocument: Send {
+pub trait PageDocument: Send + Sync {
     fn page_count(&self) -> usize;
     /// Размер страницы в пунктах (1/72 дюйма).
     fn page_size(&self, page: usize) -> (f32, f32);
     /// Рендер страницы в BGRA с шириной `width_px` (высота пропорциональна).
     fn render_page_native(&self, page: usize, width_px: i32) -> Result<RenderedPage, String>;
+    /// Рендер страницы шириной `full_w`, из которой вырезаны столбцы `[x0, x0 + out_w)`.
+    /// Движки могут переопределить, чтобы не рисовать лишнего.
+    fn render_page_clip(&self, page: usize, full_w: i32, x0: i32, out_w: i32) -> Result<RenderedPage, String> {
+        let full = self.render_page_native(page, full_w)?;
+        Ok(crop_columns(full, x0, out_w))
+    }
     fn outline(&self) -> Vec<PageOutlineItem> {
         Vec::new()
     }
     fn page_text(&self, _page: usize) -> Option<String> {
         None
     }
+}
+
+/// Кодирует страницу в 24-битный BMP (читается GDI+; для обложек библиотеки).
+pub fn encode_bmp24(page: &RenderedPage) -> Vec<u8> {
+    let (w, h) = (page.w as usize, page.h as usize);
+    let row = (w * 3 + 3) & !3;
+    let size = 54 + row * h;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0u8; 24]);
+    let pad = vec![0u8; row - w * 3];
+    for y in (0..h).rev() {
+        let src = &page.px[y * w * 4..(y + 1) * w * 4];
+        for px in src.chunks_exact(4) {
+            out.extend_from_slice(&px[0..3]);
+        }
+        out.extend_from_slice(&pad);
+    }
+    out
+}
+
+/// Вырезает столбцы `[x0, x0 + out_w)` из растра.
+pub fn crop_columns(src: RenderedPage, x0: i32, out_w: i32) -> RenderedPage {
+    if x0 <= 0 && out_w >= src.w {
+        return src;
+    }
+    let x0 = x0.clamp(0, src.w - 1);
+    let out_w = out_w.clamp(1, src.w - x0);
+    let mut px = Vec::with_capacity((out_w * src.h * 4) as usize);
+    for y in 0..src.h as usize {
+        let row = y * src.w as usize * 4;
+        px.extend_from_slice(&src.px[row + x0 as usize * 4..row + (x0 + out_w) as usize * 4]);
+    }
+    RenderedPage { w: out_w, h: src.h, px }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,21 +113,114 @@ impl PageColorMode {
     }
 }
 
-struct Cached {
+/// Ширина превью страницы в пикселях.
+const PREVIEW_W: i32 = 320;
+/// Предел ширины чёткого рендера (дальше растягиваем), чтобы не съесть память на больших zoom.
+const MAX_FULL_PX: i32 = 3600;
+/// Бюджет памяти чётких страниц.
+const FULL_BUDGET_BYTES: usize = 110 * 1024 * 1024;
+/// Сколько превью держим в памяти (по ~0,6 МБ).
+const MAX_PREVIEWS: usize = 48;
+/// Сколько заданий держим в очереди.
+const MAX_QUEUE: usize = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct JobKey {
     page: usize,
-    width_px: i32,
-    w: i32,
-    h: i32,
-    px: Vec<u8>,
-    /// Отступ контента слева/сверху в пикселях (автообрезка полей).
-    crop: (i32, i32),
+    full_px: i32,
+    x0: i32,
+    preview: bool,
+}
+
+struct RenderMsg {
+    gen: u64,
+    key: JobKey,
+    result: Result<Rendered, String>,
+}
+
+struct Rendered {
+    bmp: Bitmap,
+    /// Превью: поля содержимого слева/справа (доли ширины).
+    margins: Option<(f32, f32)>,
+    /// Чёткая страница с обрезкой: содержимое упирается в край — обрезка режет контент.
+    edge_hit: bool,
+}
+
+struct State {
+    queue: Vec<JobKey>,
+    current: Option<JobKey>,
+    quit: bool,
+    gen: u64,
+    color_mode: u8,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    cv: Condvar,
+}
+
+fn worker(doc: Arc<dyn PageDocument>, shared: Arc<Shared>, tx: mpsc::Sender<RenderMsg>) {
+    loop {
+        let (job, gen, mode) = {
+            let mut st = match shared.state.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            loop {
+                if st.quit {
+                    return;
+                }
+                if !st.queue.is_empty() {
+                    let j = st.queue.remove(0);
+                    st.current = Some(j);
+                    break (j, st.gen, st.color_mode);
+                }
+                st = match shared.cv.wait(st) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+            }
+        };
+        let result = render_job(&*doc, job, PageColorMode::from_u8(mode));
+        if let Ok(mut st) = shared.state.lock() {
+            st.current = None;
+        }
+        if tx.send(RenderMsg { gen, key: job, result }).is_err() {
+            return;
+        }
+        crate::platform::post_wake();
+    }
+}
+
+fn render_job(doc: &dyn PageDocument, job: JobKey, mode: PageColorMode) -> Result<Rendered, String> {
+    let (mut page, margins, edge_hit) = if job.preview {
+        let p = doc.render_page_native(job.page, PREVIEW_W)?;
+        let m = content_margins(&p.px, p.w, p.h);
+        (p, m, false)
+    } else {
+        let out_w = (job.full_px - 2 * job.x0).max(16);
+        let p = doc.render_page_clip(job.page, job.full_px, job.x0, out_w)?;
+        let hit = job.x0 > 0 && touches_side_edges(&p.px, p.w, p.h);
+        (p, None, hit)
+    };
+    if page.w <= 0 || page.h <= 0 || page.px.len() < (page.w as usize) * (page.h as usize) * 4 {
+        return Err("Пустой результат рендера".into());
+    }
+    apply_color_mode(&mut page.px, mode);
+    let bmp = Bitmap::from_bgra(page.w, page.h, &page.px).ok_or_else(|| "Не удалось создать растр страницы".to_string())?;
+    Ok(Rendered { bmp, margins, edge_hit })
+}
+
+struct FullEntry {
+    key: JobKey,
+    bmp: Bitmap,
+    used: u64,
 }
 
 pub struct FixedPageReader {
-    pub doc: Box<dyn PageDocument>,
+    pub doc: Arc<dyn PageDocument>,
     /// Индекс текущей страницы (по верхней границе области чтения).
     pub page: usize,
-    pub scroll: f64,
     /// Масштаб: 1.0 — страница по ширине контента.
     pub zoom: f32,
     pub color_mode: PageColorMode,
@@ -72,24 +228,66 @@ pub struct FixedPageReader {
     pub outline: Vec<PageOutlineItem>,
     /// Разрыв между страницами в логических px.
     pub gap: f32,
-    cache: Vec<Cached>,
-    max_entries: usize,
+    full: Vec<FullEntry>,
+    previews: HashMap<usize, (Bitmap, u64)>,
+    margins: HashMap<usize, (f32, f32)>,
+    /// Общая обрезка боковых полей (доля ширины с каждой стороны).
+    crop: f32,
+    crop_locked: bool,
+    crop_value: f32,
+    /// Обнаружено, что обрезка режет содержимое (полноформатные иллюстрации): для документа отключена.
+    crop_clipping: bool,
+    frame_no: u64,
+    last_scroll: f64,
+    dir: i32,
+    /// Верхние границы страниц (len = n + 1), кэш для быстрых запросов.
+    offsets: Vec<f32>,
+    offsets_key: (f32, f32, f32),
+    shared: Arc<Shared>,
+    rx: mpsc::Receiver<RenderMsg>,
+    failed: HashSet<JobKey>,
+    submitted: Vec<JobKey>,
+    generation: u64,
 }
 
 impl FixedPageReader {
     pub fn new(doc: Box<dyn PageDocument>, zoom: f32, color_mode: u8, auto_crop: bool) -> Self {
         let outline = doc.outline();
+        let doc: Arc<dyn PageDocument> = Arc::from(doc);
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State { queue: Vec::new(), current: None, quit: false, gen: 0, color_mode }),
+            cv: Condvar::new(),
+        });
+        {
+            let (d, s) = (Arc::clone(&doc), Arc::clone(&shared));
+            let _ = std::thread::Builder::new().name("mr-page-render".into()).spawn(move || worker(d, s, tx));
+        }
         FixedPageReader {
             doc,
             page: 0,
-            scroll: 0.0,
             zoom: zoom.clamp(0.5, 4.0),
             color_mode: PageColorMode::from_u8(color_mode),
             auto_crop,
             outline,
             gap: 16.0,
-            cache: Vec::new(),
-            max_entries: 6,
+            full: Vec::new(),
+            previews: HashMap::new(),
+            margins: HashMap::new(),
+            crop: 0.0,
+            crop_locked: false,
+            crop_value: 0.0,
+            crop_clipping: false,
+            frame_no: 0,
+            last_scroll: 0.0,
+            dir: 1,
+            offsets: Vec::new(),
+            offsets_key: (0.0, 0.0, 0.0),
+            shared,
+            rx,
+            failed: HashSet::new(),
+            submitted: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -97,29 +295,86 @@ impl FixedPageReader {
         self.doc.page_count()
     }
 
-    /// Размер страницы на экране при текущем масштабе (логические px).
+    /// Размер страницы на экране при текущем масштабе: (видимая ширина, высота), логические px.
     pub fn page_display_size(&self, page: usize, content_w: f32) -> (f32, f32) {
         let (pw, ph) = self.doc.page_size(page);
+        let vis_w = content_w * self.zoom;
         if pw <= 0.0 || ph <= 0.0 {
-            return (content_w, content_w * 1.414);
+            return (vis_w, vis_w * 1.414);
         }
-        let w = (content_w * self.zoom).min(content_w * 4.0);
-        (w, w * ph / pw)
+        let full_w = vis_w / (1.0 - 2.0 * self.crop);
+        (vis_w, full_w * ph / pw)
     }
 
-    /// Сбрасывает кэш отрендеренных страниц (после смены режима цвета/обрезки).
+    fn build_offsets(&self, content_w: f32) -> Vec<f32> {
+        let n = self.page_count();
+        let mut v = Vec::with_capacity(n + 1);
+        let mut y = 0.0f32;
+        for i in 0..n {
+            v.push(y);
+            y += self.page_display_size(i, content_w).1 + self.gap;
+        }
+        v.push(y);
+        v
+    }
+
+    fn offsets_ok(&self, content_w: f32) -> bool {
+        self.offsets.len() == self.page_count() + 1
+            && (self.offsets_key.0 - content_w).abs() < 0.01
+            && (self.offsets_key.1 - self.zoom).abs() < 1e-4
+            && (self.offsets_key.2 - self.crop).abs() < 1e-5
+    }
+
+    fn ensure_offsets(&mut self, content_w: f32) {
+        if !self.offsets_ok(content_w) {
+            self.offsets = self.build_offsets(content_w);
+            self.offsets_key = (content_w, self.zoom, self.crop);
+        }
+    }
+
+    /// Сбрасывает всё, что нарисовано (смена режима цвета/масштаба).
     pub fn cache_clear(&mut self) {
-        self.cache.clear();
+        self.full.clear();
+        self.previews.clear();
+        self.failed.clear();
+        self.submitted.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.offsets.clear();
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.queue.clear();
+            st.gen = self.generation;
+            st.color_mode = match self.color_mode {
+                PageColorMode::Original => 0,
+                PageColorMode::Dim => 1,
+                PageColorMode::Night => 2,
+            };
+        }
+    }
+
+    /// Сбрасывает только чёткие страницы (смена масштаба/обрезки): превью остаются как заглушки.
+    pub fn zoom_changed(&mut self) {
+        self.full.clear();
+        self.failed.clear();
+        self.submitted.clear();
+        self.offsets.clear();
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.queue.clear();
+        }
+    }
+
+    /// Пересчитать общую обрезку полей (после переключения «Обрезка полей»).
+    pub fn reset_crop(&mut self) {
+        self.crop_locked = false;
+        self.crop_clipping = false;
+        self.zoom_changed();
     }
 
     /// Полная высота всех страниц при текущем масштабе.
     pub fn total_height(&self, content_w: f32) -> f32 {
-        let n = self.page_count();
-        let mut h = 0.0;
-        for i in 0..n {
-            h += self.page_display_size(i, content_w).1 + self.gap;
+        if self.offsets_ok(content_w) {
+            return self.offsets[self.offsets.len() - 1].max(0.0);
         }
-        h.max(0.0)
+        self.build_offsets(content_w).last().copied().unwrap_or(0.0).max(0.0)
     }
 
     pub fn max_scroll(&self, content_w: f32, viewport_h: f32) -> f64 {
@@ -128,6 +383,10 @@ impl FixedPageReader {
 
     /// Верхняя граница страницы `page` в координатах прокрутки.
     pub fn page_top(&self, page: usize, content_w: f32) -> f32 {
+        if self.offsets_ok(content_w) {
+            let n = self.page_count();
+            return self.offsets[page.min(n)];
+        }
         let n = page.min(self.page_count());
         let mut y = 0.0;
         for i in 0..n {
@@ -139,173 +398,420 @@ impl FixedPageReader {
     pub fn current_page_at(&self, scroll: f64, content_w: f32) -> usize {
         let y = scroll as f32;
         let n = self.page_count().max(1);
+        if self.offsets_ok(content_w) {
+            let mut lo = 0usize;
+            let mut hi = n - 1;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if y < self.offsets[mid + 1] - self.gap * 0.5 {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            return lo;
+        }
+        let mut top = 0.0f32;
         for i in 0..n {
-            let top = self.page_top(i, content_w);
             let (_, ph) = self.page_display_size(i, content_w);
             if y < top + ph + self.gap * 0.5 {
                 return i;
             }
+            top += ph + self.gap;
         }
         n - 1
     }
 
-    /// Приводит прокрутку к началу страницы (для перелистывания).
-    pub fn scroll_to_page(&mut self, page: usize, content_w: f32) {
+    /// Прокрутка, при которой `page` стоит у верхней границы. Запоминает страницу как текущую.
+    pub fn scroll_to_page(&mut self, page: usize, content_w: f32) -> f64 {
+        self.ensure_offsets(content_w);
         let n = self.page_count();
         let p = if n == 0 { 0 } else { page.min(n - 1) };
         self.page = p;
-        self.scroll = self.page_top(p, content_w) as f64;
+        self.page_top(p, content_w) as f64
     }
 
-    /// Готовит кадр: рендерит и кэширует видимые страницы + соседние для prefetch.
-    /// Возвращает элементы для рисования (источник — кэш, назначение — экран).
-    pub fn prepare_view(&mut self, x: i32, y: i32, w: i32, h: i32, scale: f32) -> Vec<DrawPage> {
+    /// Страницы, по превью которых оценивается общая обрезка полей (равномерно по книге).
+    fn sample_pages(n: usize) -> Vec<usize> {
+        if n <= 3 {
+            return (0..n).collect();
+        }
+        let k = 8.min(n - 2);
+        let mut v: Vec<usize> = (0..k).map(|j| 1 + j * (n - 2) / k).collect();
+        v.dedup();
+        v
+    }
+
+    /// Применяет общую обрезку полей. Возвращает новую прокрутку, если геометрия изменилась.
+    fn update_crop(&mut self, scroll: f64, content_w: f32) -> Option<f64> {
+        let n = self.page_count();
+        let enabled = self.auto_crop && !self.crop_clipping;
+        if enabled && !self.crop_locked && n > 0 && Self::sample_pages(n).iter().all(|p| self.margins.contains_key(p)) {
+            // Первую и последнюю страницы (обложки, форзацы) не учитываем.
+            let skip_edges = n > 3;
+            let m = self
+                .margins
+                .iter()
+                .filter(|(p, _)| !skip_edges || (**p != 0 && **p != n - 1))
+                .map(|(_, (l, r))| l.min(*r))
+                .fold(f32::MAX, f32::min);
+            let c = if m == f32::MAX { 0.0 } else { (m - 0.02).clamp(0.0, 0.30) };
+            self.crop_value = if c < 0.02 { 0.0 } else { c };
+            self.crop_locked = true;
+        }
+        let target = if enabled && self.crop_locked { self.crop_value } else { 0.0 };
+        if (target - self.crop).abs() < 1e-5 {
+            return None;
+        }
+        // Сохраняем положение внутри страницы при смене геометрии.
+        self.ensure_offsets(content_w);
+        let p = self.current_page_at(scroll, content_w);
+        let top = self.page_top(p, content_w);
+        let h = self.page_display_size(p, content_w).1.max(1.0);
+        let frac = ((scroll as f32 - top) / h).clamp(0.0, 1.0);
+        self.crop = target;
+        self.full.clear();
+        self.failed.clear();
+        self.submitted.clear();
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.queue.clear();
+        }
+        self.offsets.clear();
+        self.ensure_offsets(content_w);
+        let ntop = self.page_top(p, content_w);
+        let nh = self.page_display_size(p, content_w).1;
+        Some((ntop + frac * nh) as f64)
+    }
+
+    /// Готовит кадр: забирает готовые страницы, обновляет очередь рендера и возвращает
+    /// элементы для рисования в физических пикселях. `x, y, w, h` — область чтения (логические px).
+    /// `scroll` может быть скорректирован (смена автообрезки).
+    pub fn prepare_view(&mut self, scroll: &mut f64, y: i32, w: i32, h: i32, scale: f32) -> Vec<DrawItem> {
         let mut items = Vec::new();
         if w <= 0 || h <= 0 || self.page_count() == 0 {
             return items;
         }
+        self.frame_no += 1;
         let content_w = w as f32;
-        let view_top = self.scroll as f32;
-        let view_bottom = view_top + h as f32;
+        self.drain_results();
+        if let Some(ns) = self.update_crop(*scroll, content_w) {
+            *scroll = ns;
+        }
+        self.ensure_offsets(content_w);
         let n = self.page_count();
-        for i in 0..n {
-            let (pw, ph) = self.page_display_size(i, content_w);
+        let max_scroll = (self.total_height(content_w) - h as f32).max(0.0) as f64;
+        if *scroll > max_scroll {
+            *scroll = max_scroll;
+        }
+        if (*scroll - self.last_scroll).abs() > 0.5 {
+            self.dir = if *scroll > self.last_scroll { 1 } else { -1 };
+            self.last_scroll = *scroll;
+        }
+        let view_top = *scroll as f32;
+        let view_bottom = view_top + h as f32;
+        let phys_w = (w as f32 * scale).round() as i32;
+        let mid = view_top + h as f32 * 0.5;
+
+        // Видимые страницы.
+        let first = self.current_page_at(*scroll, content_w);
+        let mut visible: Vec<usize> = Vec::new();
+        for i in first..n {
             let top = self.page_top(i, content_w);
-            if top > view_bottom + ph {
+            if top > view_bottom {
                 break;
             }
-            if top + ph < view_top {
-                continue;
+            let ph = self.page_display_size(i, content_w).1;
+            if top + ph >= view_top {
+                visible.push(i);
             }
-            let target_px = (pw * scale).round().max(32.0) as i32;
-            if !self.cache_key(i, target_px) {
-                self.render_into_cache(i, target_px);
-            }
-            let Some(c) = self.cache.iter().find(|c| c.page == i && c.width_px == target_px) else {
-                continue;
-            };
-            let (rw, rh) = (c.w, c.h);
-            let (cx, cy) = c.crop;
-            // Автообрезка: показываем содержательную область, растягивая на ширину страницы.
-            let sx = cx as f32 / rw as f32;
-            let sy = cy as f32 / rh as f32;
-            let sw = (1.0 - sx * 2.0).max(0.05);
-            let sh = (1.0 - sy * 2.0).max(0.05);
-            let disp_top = top - view_top;
-            let dst_x = x;
-            let dst_w = (pw * sw).round() as i32;
-            let dst_h = (ph * sh).round() as i32;
-            let dst_y = y + disp_top.round() as i32 + (ph * sy).round() as i32;
-            // Обрезка по области чтения (виртуально длинные страницы всё равно цельные).
-            items.push(DrawPage {
-                page: i,
-                width_px: target_px,
-                src: (sx, sy, sw, sh),
-                dst: (dst_x, dst_y, dst_w, dst_h),
-            });
         }
-        // Prefetch: страницы сразу за нижней и перед верхней границей.
-        if let Some(last) = items.last().map(|d| d.page) {
-            if last + 1 < n {
-                let i = last + 1;
-                let target = (self.page_display_size(i, content_w).0 * scale).round().max(32.0) as i32;
-                if !self.cache_key(i, target) {
-                    self.render_into_cache(i, target);
+        // Страница, начавшаяся выше `first` и всё ещё видимая, учтена current_page_at (≤ gap/2 допуск).
+        if first > 0 {
+            let i = first - 1;
+            let top = self.page_top(i, content_w);
+            if top + self.page_display_size(i, content_w).1 >= view_top {
+                visible.insert(0, i);
+            }
+        }
+
+        // Очередь заданий: что нужно прямо сейчас — в порядке важности.
+        let mut wanted: Vec<JobKey> = Vec::new();
+        let mut by_center = visible.clone();
+        by_center.sort_by(|a, b| {
+            let da = (self.page_top(*a, content_w) + self.page_display_size(*a, content_w).1 * 0.5 - mid).abs();
+            let db = (self.page_top(*b, content_w) + self.page_display_size(*b, content_w).1 * 0.5 - mid).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for &i in &by_center {
+            if !self.previews.contains_key(&i) {
+                wanted.push(self.preview_key(i));
+            }
+        }
+        for &i in &by_center {
+            let k = self.full_key(i, content_w, scale);
+            if !self.has_full(&k) && !self.failed.contains(&k) {
+                wanted.push(k);
+            }
+        }
+        // Упреждающий рендер: по направлению прокрутки.
+        let (lo, hi) = (visible.first().copied().unwrap_or(0), visible.last().copied().unwrap_or(0));
+        let ahead: Vec<usize> = if self.dir >= 0 {
+            (hi + 1..(hi + 4).min(n)).collect()
+        } else {
+            (lo.saturating_sub(3)..lo).rev().collect()
+        };
+        for &i in &ahead {
+            if !self.previews.contains_key(&i) {
+                wanted.push(self.preview_key(i));
+            }
+        }
+        if let Some(&i) = ahead.first() {
+            let k = self.full_key(i, content_w, scale);
+            if !self.has_full(&k) && !self.failed.contains(&k) {
+                wanted.push(k);
+            }
+        }
+        // Превью выборочных страниц нужны для расчёта обрезки полей, если она ещё не посчитана.
+        if self.auto_crop && !self.crop_locked && !self.crop_clipping {
+            for i in Self::sample_pages(n) {
+                if !self.previews.contains_key(&i) && !self.margins.contains_key(&i) {
+                    wanted.push(self.preview_key(i));
                 }
             }
         }
+        wanted.dedup();
+        wanted.truncate(MAX_QUEUE);
+        self.submit(wanted);
+
+        // Рисуем.
+        for &i in &visible {
+            let top = self.page_top(i, content_w);
+            let (vis_w, ph) = self.page_display_size(i, content_w);
+            let shown_w = vis_w.min(content_w);
+            let dst_y = ((top - view_top) * scale).round() as i32;
+            let rect_log = (
+                ((content_w - shown_w) * 0.5).round() as i32,
+                y + (top - view_top).round() as i32,
+                shown_w.round() as i32,
+                ph.round() as i32,
+            );
+            let key = self.full_key(i, content_w, scale);
+            let nat_full = (vis_w / (1.0 - 2.0 * self.crop) * scale).round() as i32;
+            let nat_h = (ph * scale).round().max(1.0) as i32;
+            let nat_w = (shown_w * scale).round().max(1.0) as i32;
+            let nat_x = (((content_w - shown_w) * 0.5) * scale).round() as i32;
+            let out_w = (key.full_px - 2 * key.x0).max(16);
+            // Доля видимой части обрезанной страницы (при zoom > 1 видим только центр).
+            let vis_frac = (content_w / vis_w).min(1.0);
+            let src_w_f = out_w as f32 * vis_frac;
+            let src_x_f = (out_w as f32 - src_w_f) * 0.5;
+            if let Some(idx) = self.full.iter().position(|e| e.key == key) {
+                self.full[idx].used = self.frame_no;
+                let b = self.full[idx].bmp.as_ref();
+                let sw = (src_w_f.round() as i32).clamp(1, b.w);
+                let sx = (src_x_f.round() as i32).clamp(0, b.w - sw);
+                // Размер совпал с экранным — 1:1 (быстрый BitBlt); иначе растягиваем.
+                let dst_px = if key.full_px == nat_full {
+                    (((phys_w - sw) / 2).max(0), dst_y, sw, b.h)
+                } else {
+                    (nat_x, dst_y, nat_w, nat_h)
+                };
+                items.push(DrawItem { page: i, kind: ItemKind::Image { bmp: b, src: (sx, 0, sw, b.h) }, dst_px, rect_log });
+            } else if let Some((pb, used)) = self.previews.get_mut(&i) {
+                *used = self.frame_no;
+                let b = pb.as_ref();
+                // Доли страницы целиком: учитываем обрезку и видимую часть.
+                let c = self.crop;
+                let fl = c + (1.0 - 2.0 * c) * (src_x_f / out_w as f32);
+                let fr = c + (1.0 - 2.0 * c) * ((src_x_f + src_w_f) / out_w as f32);
+                let sx = (fl * b.w as f32).round() as i32;
+                let sw = (((fr - fl) * b.w as f32).round() as i32).max(1);
+                items.push(DrawItem {
+                    page: i,
+                    kind: ItemKind::Image { bmp: b, src: (sx, 0, sw, b.h) },
+                    dst_px: (nat_x, dst_y, nat_w, nat_h),
+                    rect_log,
+                });
+            } else {
+                let kind = if self.failed.contains(&key) { ItemKind::Failed } else { ItemKind::Loading };
+                items.push(DrawItem { page: i, kind, dst_px: (nat_x, dst_y, nat_w, nat_h), rect_log });
+            }
+        }
+        self.evict();
         items
     }
 
-    /// Доступ к закэшированным пикселям страницы (после prepare_view).
-    fn cache_key(&self, page: usize, width_px: i32) -> bool {
-        self.cache.iter().any(|c| c.page == page && c.width_px == width_px)
+    fn preview_key(&self, page: usize) -> JobKey {
+        JobKey { page, full_px: PREVIEW_W, x0: 0, preview: true }
     }
 
-    pub fn cached_px(&self, page: usize, width_px: i32) -> Option<(&[u8], i32, i32)> {
-        self.cache
-            .iter()
-            .find(|c| c.page == page && c.width_px == width_px)
-            .map(|c| (c.px.as_slice(), c.w, c.h))
+    fn full_key(&self, page: usize, content_w: f32, scale: f32) -> JobKey {
+        let (vis_w, _) = self.page_display_size(page, content_w);
+        let nat_full = (vis_w / (1.0 - 2.0 * self.crop) * scale).round() as i32;
+        let full_px = nat_full.clamp(32, MAX_FULL_PX);
+        let x0 = (self.crop * full_px as f32).round() as i32;
+        JobKey { page, full_px, x0, preview: false }
     }
 
-    fn render_into_cache(&mut self, page: usize, width_px: i32) {
-        let mut rendered = match self.doc.render_page_native(page, width_px) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        if rendered.w <= 0 || rendered.h <= 0 || rendered.px.len() < (rendered.w * rendered.h * 4) as usize {
+    fn has_full(&self, k: &JobKey) -> bool {
+        self.full.iter().any(|e| e.key == *k)
+    }
+
+    fn submit(&mut self, wanted: Vec<JobKey>) {
+        if wanted == self.submitted {
             return;
         }
-        apply_color_mode(&mut rendered.px, self.color_mode);
-        let crop = if self.auto_crop {
-            content_bbox(&rendered.px, rendered.w, rendered.h)
-        } else {
-            (0, 0)
-        };
-        // Держим не больше max_entries страниц (текущая + соседние).
-        while self.cache.len() >= self.max_entries {
-            self.cache.pop();
+        if let Ok(mut st) = self.shared.state.lock() {
+            let cur = st.current;
+            st.queue = wanted.iter().copied().filter(|k| Some(*k) != cur).collect();
+            self.submitted = wanted;
+            if !st.queue.is_empty() {
+                self.shared.cv.notify_one();
+            }
         }
-        self.cache.insert(
-            0,
-            Cached { page, width_px, w: rendered.w, h: rendered.h, px: rendered.px, crop },
-        );
     }
+
+    fn drain_results(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            if m.gen != self.generation {
+                continue;
+            }
+            match m.result {
+                Ok(Rendered { bmp, margins, edge_hit }) => {
+                    if edge_hit && self.crop > 0.0 {
+                        // Обрезка режет содержимое (иллюстрация во весь лист): отключаем её для документа.
+                        self.crop_clipping = true;
+                    }
+                    if m.key.preview {
+                        if let Some(mg) = margins {
+                            self.margins.insert(m.key.page, mg);
+                        } else {
+                            // Пустая страница не влияет на обрезку, но отмечаем как «измеренную».
+                            self.margins.entry(m.key.page).or_insert((0.5, 0.5));
+                        }
+                        self.previews.insert(m.key.page, (bmp, self.frame_no));
+                    } else {
+                        self.full.retain(|e| e.key != m.key);
+                        self.full.push(FullEntry { key: m.key, bmp, used: self.frame_no });
+                    }
+                }
+                Err(_) => {
+                    self.failed.insert(m.key);
+                }
+            }
+        }
+    }
+
+    fn evict(&mut self) {
+        let mut total: usize = self.full.iter().map(|e| e.bmp.bytes()).sum();
+        while total > FULL_BUDGET_BYTES && self.full.len() > 1 {
+            let (idx, _) = self
+                .full
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.used + 1 < self.frame_no)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, e)| (i, e.used))
+                .unwrap_or((usize::MAX, 0));
+            if idx == usize::MAX {
+                break;
+            }
+            total -= self.full[idx].bmp.bytes();
+            self.full.swap_remove(idx);
+        }
+        while self.previews.len() > MAX_PREVIEWS {
+            let oldest = self.previews.iter().min_by_key(|(_, (_, u))| *u).map(|(k, _)| *k);
+            match oldest {
+                Some(k) if self.previews.get(&k).map_or(false, |(_, u)| *u + 1 < self.frame_no) => {
+                    self.previews.remove(&k);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Есть ли задания в работе (для индикации).
+    pub fn has_pending(&self) -> bool {
+        self.shared.state.lock().map_or(false, |s| s.current.is_some() || !s.queue.is_empty())
+    }
+}
+
+impl Drop for FixedPageReader {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.quit = true;
+            st.queue.clear();
+        }
+        self.shared.cv.notify_all();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ItemKind {
+    /// Готовый растр (чёткий или превью) и его источник в пикселях.
+    Image { bmp: BitmapRef, src: (i32, i32, i32, i32) },
+    Loading,
+    Failed,
 }
 
 /// Готовый к рисованию элемент страницы.
 #[derive(Clone, Copy)]
-pub struct DrawPage {
+pub struct DrawItem {
     pub page: usize,
-    pub width_px: i32,
-    /// Доли источника (sx, sy, sw, sh) после автообрезки.
-    pub src: (f32, f32, f32, f32),
-    /// Прямоугольник назначения в логических px.
-    pub dst: (i32, i32, i32, i32),
+    pub kind: ItemKind,
+    /// Прямоугольник назначения в физических px относительно верха области чтения.
+    pub dst_px: (i32, i32, i32, i32),
+    /// Тот же прямоугольник в логических px (для заглушек и текста).
+    pub rect_log: (i32, i32, i32, i32),
 }
 
-/// Автообрезка однотонных полей: находит ограничивающий прямоугольник
-/// непохожих на фон (белый) пикселей. Возвращает отступ в пикселях (x, y).
-pub fn content_bbox(px: &[u8], w: i32, h: i32) -> (i32, i32) {
+/// Левое/правое поля содержимого (доли ширины), по пикселям темнее белой бумаги.
+/// `None` — страница пустая или содержимое занимает почти всю ширину не пригодно для обрезки.
+pub fn content_margins(px: &[u8], w: i32, h: i32) -> Option<(f32, f32)> {
     if w <= 8 || h <= 8 {
-        return (0, 0);
+        return None;
     }
     let stride = (w * 4) as usize;
     let mut min_x = w;
-    let mut max_x = 0;
-    let mut min_y = h;
-    let mut max_y = 0;
-    for y in 0..h {
+    let mut max_x = -1;
+    for y in (0..h).step_by(2) {
         let row = y as usize * stride;
         for x in 0..w {
             let o = row + x as usize * 4;
-            let (b, g, r) = (px[o], px[o + 1], px[o + 2]);
-            // Порог: заметно темнее белой бумаги.
-            if r < 238 || g < 238 || b < 238 {
+            if px[o] < 232 || px[o + 1] < 232 || px[o + 2] < 232 {
                 if x < min_x {
                     min_x = x;
                 }
                 if x > max_x {
                     max_x = x;
                 }
-                if y < min_y {
-                    min_y = y;
-                }
-                if y > max_y {
-                    max_y = y;
-                }
             }
         }
     }
-    if min_x > max_x || min_y > max_y {
-        return (0, 0);
+    if max_x < min_x {
+        return None;
     }
-    let pad_x = ((max_x - min_x) as f32 * 0.04).round() as i32 + 8;
-    let pad_y = ((max_y - min_y) as f32 * 0.04).round() as i32 + 8;
-    let cx = (min_x - pad_x).max(0).min(w / 4);
-    let cy = (min_y - pad_y).max(0).min(h / 4);
-    (cx, cy)
+    Some((min_x as f32 / w as f32, (w - 1 - max_x) as f32 / w as f32))
+}
+
+/// Есть ли непустые пиксели в крайних столбцах растра (содержимое продолжается за обрезкой).
+pub fn touches_side_edges(px: &[u8], w: i32, h: i32) -> bool {
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let stride = (w * 4) as usize;
+    let mut hits = 0;
+    for y in (0..h).step_by(2) {
+        let row = y as usize * stride;
+        for x in [0, 1, w - 2, w - 1] {
+            let o = row + x as usize * 4;
+            if px[o] < 215 || px[o + 1] < 215 || px[o + 2] < 215 {
+                hits += 1;
+            }
+        }
+    }
+    // Одиночные «грязные» пиксели скана не считаем — нужна заметная линия содержимого.
+    hits >= 6
 }
 
 /// Применяет цветовой режим к буферу BGRA.
@@ -332,5 +838,49 @@ pub fn apply_color_mode(px: &mut [u8], mode: PageColorMode) {
                 p[2] = inv as u8;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn margins_find_content_columns() {
+        let (w, h) = (100, 100);
+        let mut px = vec![255u8; (w * h * 4) as usize];
+        for y in 10..90 {
+            for x in 20..70 {
+                let o = ((y * w + x) * 4) as usize;
+                px[o] = 0;
+                px[o + 1] = 0;
+                px[o + 2] = 0;
+            }
+        }
+        let (l, r) = content_margins(&px, w, h).unwrap();
+        assert!((l - 0.20).abs() < 0.011, "left {}", l);
+        assert!((r - 0.30).abs() < 0.011, "right {}", r);
+    }
+
+    #[test]
+    fn bmp_has_header_and_size() {
+        let page = RenderedPage { w: 3, h: 2, px: vec![255; 24] };
+        let b = encode_bmp24(&page);
+        assert_eq!(&b[0..2], b"BM");
+        assert_eq!(b.len(), 54 + 12 * 2);
+    }
+
+    #[test]
+    fn blank_page_has_no_margins() {
+        let px = vec![255u8; 100 * 100 * 4];
+        assert!(content_margins(&px, 100, 100).is_none());
+    }
+
+    #[test]
+    fn crop_columns_keeps_rows() {
+        let src = RenderedPage { w: 4, h: 2, px: (0..32).collect() };
+        let out = crop_columns(src, 1, 2);
+        assert_eq!((out.w, out.h), (2, 2));
+        assert_eq!(&out.px[0..8], &[4, 5, 6, 7, 8, 9, 10, 11]);
     }
 }

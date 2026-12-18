@@ -37,12 +37,14 @@ struct Api {
     close_page: unsafe extern "system" fn(Handle),
     get_page_width_f: unsafe extern "system" fn(Handle) -> f32,
     get_page_height_f: unsafe extern "system" fn(Handle) -> f32,
-    bitmap_create_ex: unsafe extern "system" fn(c_int, c_int, c_int, c_int, *mut u8) -> Handle,
+    /// FPDFBitmap_CreateEx(width, height, format, first_scan, stride)
+    bitmap_create_ex: unsafe extern "system" fn(c_int, c_int, c_int, *mut u8, c_int) -> Handle,
     bitmap_fill_rect: unsafe extern "system" fn(Handle, c_int, c_int, c_int, c_int, c_long),
     render_page_bitmap: unsafe extern "system" fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int),
     bitmap_destroy: unsafe extern "system" fn(Handle),
     // Необязательные (могут отсутствовать).
-    text_load_page: Option<unsafe extern "system" fn(Handle, c_int) -> Handle>,
+    get_page_size_by_index: Option<unsafe extern "system" fn(Handle, c_int, *mut [f32; 2]) -> c_int>,
+    text_load_page: Option<unsafe extern "system" fn(Handle) -> Handle>,
     text_close_page: Option<unsafe extern "system" fn(Handle)>,
     text_count_chars: Option<unsafe extern "system" fn(Handle) -> c_int>,
     text_get_text: Option<unsafe extern "system" fn(Handle, c_int, c_int, *mut u16) -> c_int>,
@@ -83,7 +85,7 @@ fn get_opt<T>(lib: Handle, name: &str) -> Option<T> {
 fn find_dll(name: &str) -> Option<String> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for d in [dir.to_path_buf(), dir.join("libs")] {
+            for d in [dir.to_path_buf(), dir.join("libs"), crate::store::data_dir().join("libs")] {
                 let p = d.join(name);
                 if p.exists() {
                     return Some(p.to_string_lossy().into_owned());
@@ -107,6 +109,7 @@ pub struct PdfiumDoc {
 }
 
 unsafe impl Send for PdfiumDoc {}
+unsafe impl Sync for PdfiumDoc {}
 
 impl PdfiumDoc {
     pub fn open(path: &str) -> Result<PdfiumDoc, String> {
@@ -132,6 +135,7 @@ impl PdfiumDoc {
             bitmap_fill_rect: require!(lib, "FPDFBitmap_FillRect"),
             render_page_bitmap: require!(lib, "FPDF_RenderPageBitmap"),
             bitmap_destroy: require!(lib, "FPDFBitmap_Destroy"),
+            get_page_size_by_index: get_opt(lib, "FPDF_GetPageSizeByIndexF"),
             text_load_page: get_opt(lib, "FPDFText_LoadPage"),
             text_close_page: get_opt(lib, "FPDFText_ClosePage"),
             text_count_chars: get_opt(lib, "FPDFText_CountChars"),
@@ -152,15 +156,27 @@ impl PdfiumDoc {
             return Err(format!("Не удалось открыть PDF (код {}). Возможно, файл повреждён или защищён паролем.", code));
         }
         let n = unsafe { (api.get_page_count)(doc) }.max(0) as usize;
+        // Размеры страниц: быстрый вызов без разбора содержимого страницы (иначе открытие
+        // большого PDF «висит»). Если его нет — берём размер первой страницы для всех.
         let mut sizes = Vec::with_capacity(n);
+        let mut default_size = (595.0f32, 842.0f32);
+        if n > 0 {
+            let first = unsafe { (api.load_page)(doc, 0) };
+            if !first.is_null() {
+                default_size = unsafe { ((api.get_page_width_f)(first), (api.get_page_height_f)(first)) };
+                unsafe { (api.close_page)(first) };
+            }
+        }
         for i in 0..n {
-            let page = unsafe { (api.load_page)(doc, i as c_int) };
-            if page.is_null() {
-                sizes.push((595.0, 842.0)); // A4 по умолчанию
+            let mut sz = [0f32; 2];
+            let ok = match api.get_page_size_by_index {
+                Some(f) => (unsafe { f(doc, i as c_int, &mut sz) }) != 0,
+                None => false,
+            };
+            if ok && sz[0] > 1.0 && sz[1] > 1.0 {
+                sizes.push((sz[0], sz[1]));
             } else {
-                let (w, h) = unsafe { ((api.get_page_width_f)(page), (api.get_page_height_f)(page)) };
-                unsafe { (api.close_page)(page) };
-                sizes.push((w, h));
+                sizes.push(default_size);
             }
         }
         Ok(PdfiumDoc { doc: Mutex::new(doc), sizes, api, _lib: lib })
@@ -178,16 +194,23 @@ impl PageDocument for PdfiumDoc {
     }
 
     fn render_page_native(&self, page: usize, width_px: i32) -> Result<RenderedPage, String> {
+        self.render_page_clip(page, width_px, 0, width_px)
+    }
+
+    /// Рисует страницу шириной `full_w`, но только столбцы `[x0, x0 + out_w)`: без лишней памяти и работы.
+    fn render_page_clip(&self, page: usize, full_w: i32, x0: i32, out_w: i32) -> Result<RenderedPage, String> {
         let (pw, ph) = self.page_size(page);
         if pw <= 0.0 || ph <= 0.0 {
             return Err("Некорректные размеры страницы".into());
         }
-        let w = width_px.max(16);
-        let h = ((w as f32) * ph / pw).round().max(1.0) as i32;
+        let full_w = full_w.max(16);
+        let h = ((full_w as f32) * ph / pw).round().max(1.0) as i32;
+        let x0 = x0.clamp(0, full_w - 1);
+        let w = out_w.clamp(1, full_w - x0);
         let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
         let doc = self.doc.lock().map_err(|_| "PDF занят".to_string())?;
         unsafe {
-            let bmp = (self.api.bitmap_create_ex)(w, h, w * 4, FPDF_BITMAP_BGRA, px.as_mut_ptr());
+            let bmp = (self.api.bitmap_create_ex)(w, h, FPDF_BITMAP_BGRA, px.as_mut_ptr(), w * 4);
             if bmp.is_null() {
                 return Err("Не удалось создать растровую страницу PDF".into());
             }
@@ -197,7 +220,7 @@ impl PageDocument for PdfiumDoc {
                 (self.api.bitmap_destroy)(bmp);
                 return Err(format!("Не удалось загрузить страницу {}", page + 1));
             }
-            (self.api.render_page_bitmap)(bmp, page_h, 0, 0, w, h, 0, FPDF_ANNOT);
+            (self.api.render_page_bitmap)(bmp, page_h, -x0, 0, full_w, h, 0, FPDF_ANNOT);
             (self.api.close_page)(page_h);
             (self.api.bitmap_destroy)(bmp);
         }
@@ -232,8 +255,14 @@ impl PageDocument for PdfiumDoc {
         };
         let doc = self.doc.lock().ok()?;
         unsafe {
-            let tp = tp_load(*doc, page as c_int);
+            // FPDFText_LoadPage принимает уже загруженную страницу (FPDF_PAGE), а не документ.
+            let pg = (self.api.load_page)(*doc, page as c_int);
+            if pg.is_null() {
+                return None;
+            }
+            let tp = tp_load(pg);
             if tp.is_null() {
+                (self.api.close_page)(pg);
                 return None;
             }
             let n = count_chars(tp);
@@ -248,6 +277,7 @@ impl PageDocument for PdfiumDoc {
                 }
             }
             tp_close(tp);
+            (self.api.close_page)(pg);
             (!out.trim().is_empty()).then_some(out)
         }
     }

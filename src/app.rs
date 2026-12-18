@@ -108,6 +108,7 @@ pub enum Action {
     SetPdfColorMode(u8),
     /// PDF/DjVu: переключить автообрезку полей.
     TogglePdfAutoCrop,
+    TogglePdfFitPage,
 }
 
 pub struct Hit {
@@ -148,6 +149,11 @@ struct ScrollAnim {
     to: f64,
     start: Instant,
     dur_ms: u32,
+    /// true — колесо: экспоненциальное сглаживание к цели (без рывков при новых щелчках).
+    glide: bool,
+    /// true — инерция после жеста: скорость `vel` (px/с) затухает по экспоненте.
+    fling: bool,
+    vel: f64,
 }
 
 pub struct App {
@@ -168,6 +174,10 @@ pub struct App {
     pub search_open: bool,
     pub search_query: String,
     pub search_hits: Vec<usize>,
+    /// Поиск по страницам PDF/DjVu идёт в фоне: поколение запроса и результат.
+    pub search_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub search_result: std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<usize>)>>>,
+    pub search_busy: bool,
     pub search_idx: usize,
     pub active_footnote: Option<(String, String)>,
     pub scrub_rect: Option<(i32, i32, i32, i32)>,
@@ -175,6 +185,11 @@ pub struct App {
 
     pub reader: Option<Reader>,
     pub panel: Panel,
+    /// Какая шторка уже показана и когда появилась (анимация подъёма).
+    pub sheet_seen: Panel,
+    pub sheet_t0: Instant,
+    pub confirm_seen: bool,
+    pub confirm_t0: Instant,
     pub sheet_scroll: f64,
     pub sheet_max_scroll: f64,
 
@@ -208,10 +223,12 @@ pub struct App {
 
     /// Плавная прокрутка: текущая анимация (перелистывание, колесо, прыжки).
     anim: Option<ScrollAnim>,
-    anim_timer_on: bool,
-    pub(crate) panel_anim: f32,
-    /// Какая панель показывается во время закрытия.
-    pub(crate) panel_shown: Panel,
+    /// Последние точки жеста (время, y) — для инерции после отпускания пальца.
+    drag_samples: Vec<(Instant, f32)>,
+    /// Суффиксные суммы символов по строкам для оценки «~N мин» (id раскладки, суммы).
+    rem_cache: (u64, Vec<u32>),
+    /// Полотно прокрутки текста книги (кэш отрисованных строк).
+    pub canvas: crate::canvas::ScrollCanvas,
 }
 
 pub struct GdiMetrics;
@@ -282,12 +299,19 @@ impl App {
             search_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
+            search_gen: Default::default(),
+            search_result: Default::default(),
+            search_busy: false,
             search_idx: 0,
             active_footnote: None,
             scrub_rect: None,
             fullscreen: false,
             reader: None,
             panel: Panel::None,
+            sheet_seen: Panel::None,
+            sheet_t0: Instant::now(),
+            confirm_seen: false,
+            confirm_t0: Instant::now(),
             sheet_scroll: 0.0,
             sheet_max_scroll: 0.0,
             toast: None,
@@ -308,9 +332,9 @@ impl App {
             drag_start_scroll: 0.0,
             dragging: false,
             anim: None,
-            anim_timer_on: false,
-            panel_anim: 0.0,
-            panel_shown: Panel::None,
+            drag_samples: Vec::new(),
+            rem_cache: (u64::MAX, Vec::new()),
+            canvas: crate::canvas::ScrollCanvas::new(),
         }
     }
 
@@ -463,13 +487,46 @@ impl App {
         }
     }
 
+    /// Эффективный масштаб PDF/DjVu: «По ширине» — настройка pdf_zoom; «Страница целиком» —
+    /// так, чтобы первая страница помещалась по высоте области чтения.
+    pub fn apply_pdf_zoom(&mut self) {
+        let (_, _, ch) = self.reader_content_rect();
+        let (fit, zoom) = (self.store.settings.pdf_fit_page, self.store.settings.pdf_zoom as f32);
+        let w = self.win_w as f32;
+        if let Some(r) = self.reader.as_mut() {
+            if let Some(f) = r.fixed.as_mut() {
+                let page = f.current_page_at(r.scroll, w);
+                let new_zoom = if fit {
+                    let (pw, ph) = f.doc.page_size(page);
+                    if pw > 0.0 && ph > 0.0 {
+                        (ch as f32 / (w * ph / pw)).clamp(0.2, 1.0)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    zoom
+                };
+                if (new_zoom - f.zoom).abs() > 1e-4 {
+                    f.zoom = new_zoom;
+                    f.zoom_changed();
+                    r.scroll = f.scroll_to_page(page, w);
+                }
+            }
+        }
+        self.clamp_scroll();
+    }
+
     pub fn relayout(&mut self) {
         platform::set_measure_letter_spacing(self.store.settings.letter_spacing.round() as i32);
         let params = self.layout_params();
         if let Some(r) = &mut self.reader {
             if r.fixed.is_some() {
-                // Постраничные документы не переформатацией: размеры страниц уже кэшированы.
+                // Постраничные документы не переформатируются: при смене размера окна
+                // пересчитываем только масштаб «Страница целиком».
                 self.clamp_scroll();
+                if self.store.settings.pdf_fit_page {
+                    self.apply_pdf_zoom();
+                }
                 if self.reader.is_some() {
                     self.persist_progress();
                 }
@@ -630,9 +687,11 @@ impl App {
                 self.toast = None;
                 self.toast_timer = false;
             }
-            Event::Timer(_) => {
+            Event::Timer(_) | Event::Frame => {
                 self.tick_anim();
             }
+            // Фоновый рендер страницы готов: перерисовка выполняется в dispatch.
+            Event::Wake => self.poll_search(),
             Event::UpdateFound(_) => {
                 self.update_checking = false;
                 if let Some(info) = crate::update::take_found() {
@@ -663,12 +722,16 @@ impl App {
                 }
             }
         }
-        self.sync_panel_anim();
     }
 
     fn pointer_down(&mut self, x: f32, y: f32) {
         self.down = Some((x, y));
         self.dragging = false;
+        if matches!(self.anim, Some(a) if a.fling) {
+            self.anim = None; // касание гасит инерцию
+        }
+        self.drag_samples.clear();
+        self.drag_samples.push((Instant::now(), y));
         if self.confirm.is_some() {
             self.drag_ctx = ScrollCtx::None;
         } else if self.screen == Screen::Library {
@@ -706,6 +769,9 @@ impl App {
             self.pressed = None;
         }
         if self.dragging {
+            let now = Instant::now();
+            self.drag_samples.push((now, y));
+            self.drag_samples.retain(|(t, _)| now.duration_since(*t).as_millis() <= 120);
             self.anim_cancel(AnimKind::Reader);
             self.anim_cancel(AnimKind::Library);
             self.anim_cancel(AnimKind::Sheet);
@@ -738,7 +804,37 @@ impl App {
         self.dragging = false;
         self.drag_ctx = ScrollCtx::None;
         if was_drag || matches!(drag_ctx, ScrollCtx::Scrub) {
-            if matches!(drag_ctx, ScrollCtx::Reader | ScrollCtx::Scrub) {
+            // Инерция: скорость по последним ~100 мс жеста, если палец не остановился перед отпусканием.
+            let kind = match drag_ctx {
+                ScrollCtx::Reader => Some(AnimKind::Reader),
+                ScrollCtx::Library => Some(AnimKind::Library),
+                ScrollCtx::Sheet => Some(AnimKind::Sheet),
+                _ => None,
+            };
+            let mut fling_started = false;
+            if let (Some(kind), Some(&(t0, y0)), Some(&(t1, y1))) = (kind, self.drag_samples.first(), self.drag_samples.last()) {
+                let span = t1.duration_since(t0).as_secs_f64();
+                let idle = Instant::now().duration_since(t1).as_millis();
+                if span > 0.015 && idle < 70 {
+                    let vel = -((y1 - y0) as f64) / span;
+                    if vel.abs() > 350.0 {
+                        let vel = vel.clamp(-6000.0, 6000.0);
+                        self.anim = Some(ScrollAnim {
+                            kind,
+                            from: 0.0,
+                            to: 0.0,
+                            start: Instant::now(),
+                            dur_ms: 1,
+                            glide: false,
+                            fling: true,
+                            vel,
+                        });
+                        fling_started = true;
+                    }
+                }
+            }
+            self.drag_samples.clear();
+            if !fling_started && matches!(drag_ctx, ScrollCtx::Reader | ScrollCtx::Scrub) {
                 self.persist_progress();
             }
             return;
@@ -817,20 +913,18 @@ impl App {
     fn anim_start(&mut self, kind: AnimKind, to: f64, dur_ms: u32) {
         let to = self.anim_clamp(kind, to);
         let from = self.anim_current(kind);
-        self.anim = Some(ScrollAnim { kind, from, to, start: Instant::now(), dur_ms: dur_ms.max(1) });
-        self.ensure_anim_timer();
+        self.anim = Some(ScrollAnim { kind, from, to, start: Instant::now(), dur_ms: dur_ms.max(1), glide: false, fling: false, vel: 0.0 });
     }
 
     /// Колесо: накопительный глайд — новая цель = прежняя цель + дельта.
     fn anim_glide(&mut self, kind: AnimKind, delta: f64) {
         let base = match &self.anim {
-            Some(a) if a.kind == kind => a.to,
+            Some(a) if a.kind == kind && !a.fling => a.to,
             _ => self.anim_current(kind),
         };
         let from = self.anim_current(kind);
         let to = self.anim_clamp(kind, base + delta);
-        self.anim = Some(ScrollAnim { kind, from, to, start: Instant::now(), dur_ms: 160 });
-        self.ensure_anim_timer();
+        self.anim = Some(ScrollAnim { kind, from, to, start: Instant::now(), dur_ms: 160, glide: true, fling: false, vel: 0.0 });
     }
 
     fn anim_cancel(&mut self, kind: AnimKind) {
@@ -841,19 +935,68 @@ impl App {
         }
     }
 
-    fn ensure_anim_timer(&mut self) {
-        if !self.anim_timer_on {
-            platform::set_anim_timer(15);
-            self.anim_timer_on = true;
-        }
+    /// Нужны ли кадры по вертикальной синхронизации (идёт анимация прокрутки).
+    pub fn wants_frame(&self) -> bool {
+        self.anim.is_some()
+            || (self.confirm.is_some() && self.confirm_seen && self.confirm_t0.elapsed().as_millis() < 200)
+            || (self.panel != Panel::None && self.sheet_seen == self.panel && self.sheet_t0.elapsed().as_millis() < 240)
     }
 
-    /// Кадр анимации: ease-out по времени для прокрутки, экспонента для шторки.
+    /// Идёт движение (анимация или жест): верхнюю строку не подрезаем.
+    pub fn is_scrolling(&self) -> bool {
+        self.anim.is_some() || self.dragging
+    }
+
+    /// Кадр анимации: колесо — экспонента к цели, перелистывание/прыжки — ease-out по времени,
+    /// после жеста пальцем — инерция с затуханием.
     fn tick_anim(&mut self) {
-        let mut running = false;
-        if let Some(a) = self.anim {
-            let t = (a.start.elapsed().as_secs_f64() * 1000.0 / a.dur_ms as f64).min(1.0);
-            let e = 1.0 - (1.0 - t).powi(3);
+        let Some(a) = self.anim else { return };
+        let now = Instant::now();
+        let dt_ms = now.duration_since(a.start).as_secs_f64() * 1000.0;
+        if a.fling {
+            let dt = (dt_ms / 1000.0).min(0.05);
+            let cur = self.anim_current(a.kind);
+            let v = a.vel * (-dt / 0.32).exp();
+            let next = cur + (a.vel + v) * 0.5 * dt;
+            let clamped = self.anim_clamp(a.kind, next);
+            self.anim_apply(a.kind, clamped);
+            if a.kind == AnimKind::Reader {
+                self.clamp_scroll();
+            }
+            if v.abs() < 25.0 || (clamped - next).abs() > 0.01 {
+                self.anim = None;
+                if a.kind == AnimKind::Reader {
+                    self.persist_progress();
+                }
+            } else {
+                self.anim = Some(ScrollAnim { start: now, vel: v, ..a });
+            }
+            return;
+        }
+        if a.glide {
+            let cur = self.anim_current(a.kind);
+            // Сглаживание с постоянной времени ~65 мс: движение непрерывно даже при частых щелчках.
+            let alpha = 1.0 - (-dt_ms / 65.0).exp();
+            let v = self.anim_clamp(a.kind, cur + (a.to - cur) * alpha);
+            let remaining = (a.to - v).abs();
+            if remaining < 0.4 || dt_ms <= 0.0 {
+                self.anim_apply(a.kind, a.to);
+                if a.kind == AnimKind::Reader {
+                    self.clamp_scroll();
+                    self.persist_progress();
+                }
+                self.anim = None;
+            } else {
+                self.anim_apply(a.kind, v);
+                if a.kind == AnimKind::Reader {
+                    self.clamp_scroll();
+                }
+                self.anim = Some(ScrollAnim { from: v, start: now, ..a });
+            }
+        } else {
+            let t = (dt_ms / a.dur_ms as f64).min(1.0);
+            // Плавный разгон и торможение (ease-in-out cubic): страница «едет», а не прыгает.
+            let e = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
             let v = self.anim_clamp(a.kind, a.from + (a.to - a.from) * e);
             self.anim_apply(a.kind, v);
             if a.kind == AnimKind::Reader {
@@ -864,38 +1007,7 @@ impl App {
                 if a.kind == AnimKind::Reader {
                     self.persist_progress();
                 }
-            } else {
-                running = true;
             }
-        }
-        // Шторка панели: плавное появление/скрытие.
-        if self.panel != Panel::None {
-            self.panel_shown = self.panel;
-        }
-        let target = if self.panel != Panel::None { 1.0f32 } else { 0.0 };
-        let diff = target - self.panel_anim;
-        if diff.abs() > 0.005 {
-            self.panel_anim += diff * 0.35;
-            if (self.panel_anim - target).abs() < 0.005 {
-                self.panel_anim = target;
-            } else {
-                running = true;
-            }
-        }
-        if !running {
-            platform::kill_anim_timer();
-            self.anim_timer_on = false;
-        }
-    }
-
-    /// Синхронизация слайда шторки после любого события (чтобы открытие анимировалось).
-    fn sync_panel_anim(&mut self) {
-        if self.panel != Panel::None {
-            self.panel_shown = self.panel;
-        }
-        let target = if self.panel != Panel::None { 1.0f32 } else { 0.0 };
-        if (self.panel_anim - target).abs() > 0.005 {
-            self.ensure_anim_timer();
         }
     }
 
@@ -1074,11 +1186,11 @@ impl App {
             VK_UP => self.on_wheel(1.0),
             VK_DOWN => self.on_wheel(-1.0),
             VK_HOME => {
-                self.anim_start(AnimKind::Reader, 0.0, 220);
+                self.anim_start(AnimKind::Reader, 0.0, 320);
             }
             VK_END => {
                 let max = self.max_scroll_reader();
-                self.anim_start(AnimKind::Reader, max, 220);
+                self.anim_start(AnimKind::Reader, max, 320);
             }
             VK_ADD | VK_OEM_PLUS => self.do_action(Action::FontDelta(1)),
             VK_SUBTRACT | VK_OEM_MINUS => self.do_action(Action::FontDelta(-1)),
@@ -1096,11 +1208,11 @@ impl App {
         if let Some(r) = &self.reader {
             if let Some(f) = r.fixed.as_ref() {
                 let w = self.win_w as f32;
-                let cur = f.current_page_at(f.scroll, w);
+                let cur = f.current_page_at(r.scroll, w);
                 let next = (cur as i64 + dir as i64).clamp(0, f.page_count() as i64 - 1) as usize;
                 if next != cur {
                     let target = f.page_top(next, w) as f64;
-                    self.anim_start(AnimKind::Reader, target, 200);
+                    self.anim_start(AnimKind::Reader, target, 280);
                 }
                 return;
             }
@@ -1122,7 +1234,7 @@ impl App {
         };
         if (next - r.scroll).abs() > 0.1 {
             let target = r.layout.snap_scroll_to_line(next);
-            self.anim_start(AnimKind::Reader, target, 200);
+            self.anim_start(AnimKind::Reader, target, 280);
         }
     }
 
@@ -1140,8 +1252,8 @@ impl App {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            if !matches!(ext.as_str(), "fb2" | "epub" | "txt" | "text") {
-                last_err = Some(format!("«{}»: поддерживаются только FB2, EPUB и TXT", name));
+            if !matches!(ext.as_str(), "fb2" | "epub" | "txt" | "text" | "pdf" | "djvu" | "djv") {
+                last_err = Some(format!("«{}»: поддерживаются FB2, EPUB, TXT, PDF и DjVu", name));
                 continue;
             }
             match self.store.import_path(&path) {
@@ -1257,9 +1369,11 @@ impl App {
         };
         let s = &self.store.settings;
         let mut fixed = FixedPageReader::new(doc, s.pdf_zoom as f32, s.pdf_color_mode, s.pdf_auto_crop);
+        let mut start_scroll = 0.0;
         if let Some(p) = self.store.progress_of(&rec.id) {
-            fixed.scroll_to_page(p.anchor.chapter, self.win_w as f32);
+            start_scroll = fixed.scroll_to_page(p.anchor.chapter, self.win_w as f32);
         }
+
         let book = Book {
             title: rec.title.clone(),
             author: (!rec.author.is_empty()).then(|| rec.author.clone()),
@@ -1272,8 +1386,8 @@ impl App {
         self.reader = Some(Reader {
             book_id: rec.id.clone(),
             book,
-            layout: DocLayout { lines: Vec::new(), height: 0, params: self.layout_params() },
-            scroll: fixed.scroll,
+            layout: DocLayout { id: 0, lines: Vec::new(), height: 0, params: self.layout_params() },
+            scroll: start_scroll,
             fixed: Some(fixed),
         });
         self.screen = Screen::Reader;
@@ -1287,6 +1401,7 @@ impl App {
         self.search_idx = 0;
         self.active_footnote = None;
         self.scrub_rect = None;
+        self.apply_pdf_zoom();
         self.clamp_scroll();
         self.persist_progress();
     }
@@ -1295,6 +1410,7 @@ impl App {
         self.anim = None;
         self.persist_progress();
         self.reader = None;
+        self.canvas.release();
         self.panel = Panel::None;
         self.screen = Screen::Library;
         self.sheet_scroll = 0.0;
@@ -1345,16 +1461,22 @@ impl App {
     }
 
     /// Оценка оставшихся минут чтения по количеству оставшихся символов (~1100 симв/мин).
-    pub fn remaining_minutes(&self) -> Option<i32> {
+    /// Суффиксные суммы считаются один раз на раскладку — кадр не зависит от размера книги.
+    pub fn remaining_minutes(&mut self) -> Option<i32> {
         let r = self.reader.as_ref()?;
         if r.fixed.is_some() {
             return None;
         }
-        let start = r.layout.top_line_index(r.scroll);
-        let rem_chars: usize = r.layout.lines[start.min(r.layout.lines.len())..]
-            .iter()
-            .map(|l| l.words.iter().map(|w| w.text.chars().count() + 1).sum::<usize>())
-            .sum();
+        if self.rem_cache.0 != r.layout.id || self.rem_cache.1.len() != r.layout.lines.len() + 1 {
+            let mut suffix = vec![0u32; r.layout.lines.len() + 1];
+            for (i, l) in r.layout.lines.iter().enumerate().rev() {
+                let c: usize = l.words.iter().map(|w| w.text.chars().count() + 1).sum();
+                suffix[i] = suffix[i + 1].saturating_add(c as u32);
+            }
+            self.rem_cache = (r.layout.id, suffix);
+        }
+        let start = r.layout.top_line_index(r.scroll).min(r.layout.lines.len());
+        let rem_chars = self.rem_cache.1[start] as usize;
         if rem_chars < 120 {
             return None;
         }
@@ -1364,19 +1486,38 @@ impl App {
     fn run_book_search(&mut self) {
         self.search_hits.clear();
         self.search_idx = 0;
+        self.search_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.search_busy = false;
         let q = self.search_query.trim().to_lowercase();
         if q.chars().count() < 2 {
             return;
         }
         if let Some(r) = &self.reader {
             if let Some(f) = &r.fixed {
-                for p in 0..f.page_count() {
-                    if let Some(t) = f.doc.page_text(p) {
-                        if t.to_lowercase().contains(&q) {
-                            self.search_hits.push(p);
+                // Извлечение текста из сотен страниц занимает секунды — делаем в фоне.
+                use std::sync::atomic::Ordering;
+                let gen = self.search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let (doc, n) = (f.doc.clone(), f.page_count());
+                let (gen_ref, out) = (self.search_gen.clone(), self.search_result.clone());
+                self.search_busy = true;
+                std::thread::spawn(move || {
+                    let mut hits = Vec::new();
+                    for p in 0..n {
+                        if gen_ref.load(Ordering::SeqCst) != gen {
+                            return; // запрос устарел
+                        }
+                        if let Some(t) = doc.page_text(p) {
+                            if t.to_lowercase().contains(&q) {
+                                hits.push(p);
+                            }
                         }
                     }
-                }
+                    if let Ok(mut g) = out.lock() {
+                        *g = Some((gen, hits));
+                    }
+                    platform::post_wake();
+                });
+                return;
             } else {
                 for (li, _) in r.layout.lines.iter().enumerate() {
                     let lt = r.layout.line_text(li).to_lowercase();
@@ -1391,6 +1532,22 @@ impl App {
         }
     }
 
+    /// Забирает результат фонового поиска (вызывается по Event::Wake).
+    fn poll_search(&mut self) {
+        use std::sync::atomic::Ordering;
+        let res = self.search_result.lock().ok().and_then(|mut g| g.take());
+        if let Some((gen, hits)) = res {
+            if gen == self.search_gen.load(Ordering::SeqCst) {
+                self.search_busy = false;
+                self.search_hits = hits;
+                self.search_idx = 0;
+                if !self.search_hits.is_empty() {
+                    self.jump_search_hit(0);
+                }
+            }
+        }
+    }
+
     fn jump_search_hit(&mut self, idx: usize) {
         if self.search_hits.is_empty() {
             return;
@@ -1400,7 +1557,7 @@ impl App {
         let line_idx = self.search_hits[self.search_idx];
         if let Some(r) = &mut self.reader {
             if let Some(f) = r.fixed.as_mut() {
-                f.scroll_to_page(line_idx, self.win_w as f32);
+                r.scroll = f.scroll_to_page(line_idx, self.win_w as f32);
             } else if let Some(line) = r.layout.lines.get(line_idx) {
                 r.scroll = (line.y - 48).max(0) as f64;
             }
@@ -1448,7 +1605,7 @@ impl App {
     fn jump(&mut self, anchor: Anchor, from_panel: bool) {
         let Some(r) = &mut self.reader else { return };
         if let Some(f) = r.fixed.as_mut() {
-            f.scroll_to_page(anchor.chapter, self.win_w as f32);
+            r.scroll = f.scroll_to_page(anchor.chapter, self.win_w as f32);
         } else {
             r.scroll = r.layout.scroll_for_anchor(&anchor);
         }
@@ -1517,7 +1674,30 @@ impl App {
                 }
             }
             Action::ClosePanel => self.panel = Panel::None,
-            Action::GotoChapter(i) => self.jump(Anchor { chapter: i, block: 0, offset: 0 }, true),
+            Action::GotoChapter(i) => {
+                // PDF/DjVu: глава — это страница из закладок документа.
+                let fixed_page = self.reader.as_ref().and_then(|r| r.fixed.as_ref()).map(|f| {
+                    if f.outline.is_empty() {
+                        i.min(f.page_count().saturating_sub(1))
+                    } else {
+                        f.outline.get(i).map(|o| o.page).unwrap_or(0)
+                    }
+                });
+                let page = fixed_page;
+                if let Some(pg) = page {
+                    let w = self.win_w as f32;
+                    let target = self
+                        .reader
+                        .as_ref()
+                        .and_then(|r| r.fixed.as_ref())
+                        .map(|f| f.page_top(pg, w) as f64);
+                    if let Some(t) = target {
+                        self.anim_start(AnimKind::Reader, t, 320);
+                    }
+                } else {
+                    self.jump(Anchor { chapter: i, block: 0, offset: 0 }, true);
+                }
+            }
             Action::AddBookmark => self.add_bookmark(),
             Action::JumpBookmark(j) => {
                 let id = self.reader.as_ref().map(|r| r.book_id.clone()).unwrap_or_default();
@@ -1665,17 +1845,11 @@ impl App {
             Action::PdfZoomIn | Action::PdfZoomOut => {
                 let step = if a == Action::PdfZoomIn { 0.25 } else { -0.25 };
                 let z = (self.store.settings.pdf_zoom + step).clamp(0.5, 4.0);
-                if (z - self.store.settings.pdf_zoom).abs() > 1e-6 {
+                if (z - self.store.settings.pdf_zoom).abs() > 1e-6 || self.store.settings.pdf_fit_page {
                     self.store.settings.pdf_zoom = z;
+                    self.store.settings.pdf_fit_page = false;
                     self.need_save = true;
-                    if let Some(r) = self.reader.as_mut() {
-                        if let Some(f) = r.fixed.as_mut() {
-                            let page = f.page;
-                            f.zoom = z as f32;
-                            f.scroll_to_page(page, self.win_w as f32);
-                        }
-                    }
-                    self.clamp_scroll();
+                    self.apply_pdf_zoom();
                 }
             }
             Action::SetPdfColorMode(m) => {
@@ -1688,13 +1862,18 @@ impl App {
                     }
                 }
             }
+            Action::TogglePdfFitPage => {
+                self.store.settings.pdf_fit_page = !self.store.settings.pdf_fit_page;
+                self.need_save = true;
+                self.apply_pdf_zoom();
+            }
             Action::TogglePdfAutoCrop => {
                 self.store.settings.pdf_auto_crop = !self.store.settings.pdf_auto_crop;
                 self.need_save = true;
                 if let Some(r) = self.reader.as_mut() {
                     if let Some(f) = r.fixed.as_mut() {
                         f.auto_crop = self.store.settings.pdf_auto_crop;
-                        f.cache_clear();
+                        f.reset_crop();
                     }
                 }
             }

@@ -90,7 +90,7 @@ macro_rules! require {
 fn find_dll(name: &str) -> Option<String> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for d in [dir.to_path_buf(), dir.join("libs")] {
+            for d in [dir.to_path_buf(), dir.join("libs"), crate::store::data_dir().join("libs")] {
                 let p = d.join(name);
                 if p.exists() {
                     return Some(p.to_string_lossy().into_owned());
@@ -119,6 +119,7 @@ pub struct DjVuDoc {
 }
 
 unsafe impl Send for DjVuDoc {}
+unsafe impl Sync for DjVuDoc {}
 
 impl DjVuDoc {
     pub fn open(path: &str) -> Result<DjVuDoc, String> {

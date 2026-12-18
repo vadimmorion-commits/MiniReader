@@ -13,8 +13,8 @@ use crate::layout::Anchor;
 use crate::model::Book;
 use crate::settings::Settings;
 
-/// Максимальный размер файла книги (80 МБ) и обложки (8 МБ) для защиты от OOM.
-pub const MAX_BOOK_BYTES: u64 = 80 * 1024 * 1024;
+/// Максимальный размер файла книги (1 ГБ) и обложки (8 МБ) для защиты от OOM.
+pub const MAX_BOOK_BYTES: u64 = 1024 * 1024 * 1024;
 /// Лимит для постраничных форматов (PDF/DjVu), которые не читаются в память.
 pub const MAX_PAGED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -215,7 +215,6 @@ impl Store {
                     size: meta.len(),
                     added_at: now_ms(),
                 });
-                let _ = fs::write(self.no_cover_marker(stem), b"");
                 recovered += 1;
                 continue;
             }
@@ -309,6 +308,45 @@ impl Store {
         self.dir.join("covers").join(format!("{}.img", id))
     }
 
+    /// Обложка PDF/DjVu — отрисованная первая страница (BMP ~360 px). `Err` — движок
+    /// (pdfium/djvulibre) недоступен, попытку стоит повторить позже; `Ok(None)` — рендер не удался.
+    fn render_paged_cover(&self, rec_path: &Path, fmt: &str) -> Result<Option<Vec<u8>>, ()> {
+        use crate::fixed::PageDocument;
+        let path = rec_path.to_string_lossy().into_owned();
+        let doc: Box<dyn PageDocument> = if fmt == "pdf" {
+            Box::new(crate::pdf::PdfiumDoc::open(&path).map_err(|_| ())?)
+        } else {
+            Box::new(crate::djvu::DjVuDoc::open(&path).map_err(|_| ())?)
+        };
+        if doc.page_count() == 0 {
+            return Ok(None);
+        }
+        Ok(doc.render_page_native(0, 360).ok().map(|p| crate::fixed::encode_bmp24(&p)))
+    }
+
+    /// Создаёт обложку постраничной книги. Маркер «нет обложки» (.pnone) ставится только если
+    /// движок работает, но первая страница не отрисовалась.
+    fn ensure_paged_cover(&self, rec: &BookRecord) {
+        if self.cover_path(&rec.id).exists() || self.cover_path_none(&rec.id).exists() {
+            return;
+        }
+        match self.render_paged_cover(&self.book_path(rec), &rec.format) {
+            Ok(Some(bytes)) => {
+                let _ = fs::create_dir_all(self.dir.join("covers"));
+                let _ = fs::write(self.cover_path(&rec.id), bytes);
+                let _ = fs::remove_file(self.no_cover_marker(&rec.id));
+            }
+            Ok(None) => {
+                let _ = fs::write(self.cover_path_none(&rec.id), b"");
+            }
+            Err(()) => {}
+        }
+    }
+
+    fn cover_path_none(&self, id: &str) -> PathBuf {
+        self.dir.join("covers").join(format!("{}.pnone", id))
+    }
+
     fn no_cover_marker(&self, id: &str) -> PathBuf {
         self.dir.join("covers").join(format!("{}.none", id))
     }
@@ -330,10 +368,14 @@ impl Store {
     /// обложку из файла книги в covers/<id>.img один раз.
     fn ensure_covers(&self) {
         for rec in &self.books {
+            if is_paged_ext(&rec.format) {
+                self.ensure_paged_cover(rec);
+                continue;
+            }
             if self.cover_path(&rec.id).exists() || self.no_cover_marker(&rec.id).exists() {
                 continue;
             }
-            if rec.format == "txt" || is_paged_ext(&rec.format) {
+            if rec.format == "txt" {
                 let _ = fs::write(self.no_cover_marker(&rec.id), b"");
                 continue;
             }
@@ -411,7 +453,7 @@ impl Store {
         };
         fs::create_dir_all(self.dir.join("books")).map_err(|e| e.to_string())?;
         fs::copy(p, self.book_path(&rec)).map_err(|e| format!("Не удалось сохранить книгу: {}", e))?;
-        let _ = fs::write(self.no_cover_marker(&id), b"");
+        self.ensure_paged_cover(&rec);
         self.books.push(rec);
         self.save();
         Ok(id)
@@ -448,6 +490,7 @@ impl Store {
         }
         let _ = fs::remove_file(self.cover_path(id));
         let _ = fs::remove_file(self.no_cover_marker(id));
+        let _ = fs::remove_file(self.cover_path_none(id));
         self.progress.retain(|(bid, _)| bid != id);
         self.bookmarks.retain(|(bid, _)| bid != id);
         if self.last_book.as_deref() == Some(id) {

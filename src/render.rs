@@ -733,6 +733,22 @@ fn draw_icon(p: &Painter, icon: Icon, x: i32, y: i32, size: i32, color: u32) {
     }
 }
 
+
+/// Индекс сноски, на которую указывает слово (подчёркнутое/надстрочное «1», «[2]» и т.п.).
+fn footnote_index(notes: &[(String, String)], wd: &crate::layout::Word) -> Option<usize> {
+    if notes.is_empty() || !(wd.style.underline || wd.style.sup) {
+        return None;
+    }
+    let clean = wd.text.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | '.' | ';'));
+    if clean.is_empty() {
+        return None;
+    }
+    notes
+        .iter()
+        .position(|(nid, _)| nid == clean || nid.trim_start_matches(|c: char| !c.is_ascii_digit()) == clean)
+        .or_else(|| clean.parse::<usize>().ok().and_then(|n| if n >= 1 && n <= notes.len() { Some(n - 1) } else { None }))
+}
+
 fn sans(px: i32, bold: bool) -> FontKey {
     platform::font_key_for(FAMILY_SANS, px, bold, false)
 }
@@ -795,6 +811,8 @@ impl App {
             let base = self.hits.len();
             self.paint_confirm(p, &pal, tok, &conf);
             self.hits.drain(..base);
+        } else {
+            self.confirm_seen = false;
         }
         // Тонкая акцентная рамка фокуса/наведения только в режиме мыши.
         if self.confirm.is_none() && tok.mouse {
@@ -1233,6 +1251,8 @@ impl App {
         let fmt_label = match b.format.as_str() {
             "fb2" => "FB2",
             "epub" => "EPUB",
+            "pdf" => "PDF",
+            "djvu" | "djv" => "DJVU",
             _ => "TXT",
         };
         if !self.covers.contains_key(&b.id) {
@@ -1425,7 +1445,13 @@ impl App {
 
     fn paint_confirm(&mut self, p: &Painter, pal: &Palette, tok: UiTokens, conf: &Confirm) {
         let (w, h) = (self.win_w, self.win_h);
-        p.fill_rect(0, 0, w, h, pal.overlay);
+        // Диалог: затемнение появляется плавно (~180 мс), страница под ним остаётся видимой.
+        if !self.confirm_seen {
+            self.confirm_seen = true;
+            self.confirm_t0 = std::time::Instant::now();
+        }
+        let ct = (self.confirm_t0.elapsed().as_secs_f32() / 0.18).min(1.0);
+        p.scrim(0, 0, w, h, pal.overlay, (150.0 * (1.0 - (1.0 - ct).powi(3))) as u8);
         let (confirm_title, body, yes_label, destructive) = match conf {
             Confirm::DeleteBook(id) => {
                 let title_text = self
@@ -1531,21 +1557,32 @@ impl App {
             match reader.fixed.as_mut() {
                 Some(f) => {
                     let clip = p.push_clip(0, ctop, w, ch);
-                    let items = f.prepare_view(0, ctop, w, ch, self.scale);
+                    let items = f.prepare_view(&mut reader.scroll, ctop, w, ch, self.scale);
+                    let top_px = (ctop as f32 * self.scale).round() as i32;
                     for it in &items {
-                        let Some((px, sw, sh)) = f.cached_px(it.page, it.width_px) else { continue };
-                        let (sx0, sy0, swf, shf) = it.src;
-                        let src = (
-                            (sx0 * sw as f32).round() as i32,
-                            (sy0 * sh as f32).round() as i32,
-                            (swf * sw as f32).round().max(1.0) as i32,
-                            (shf * sh as f32).round().max(1.0) as i32,
-                        );
-                        p.draw_bgra(px, sw, sh, src, it.dst);
+                        match it.kind {
+                            crate::fixed::ItemKind::Image { bmp, src } => {
+                                let (dx, dy, dw, dh) = it.dst_px;
+                                p.blit_bitmap(bmp, src, (dx, dy + top_px, dw, dh));
+                            }
+                            crate::fixed::ItemKind::Loading | crate::fixed::ItemKind::Failed => {
+                                let (dx, dy, dw, dh) = it.rect_log;
+                                p.round_rect(dx, dy, dw, dh, tok.radius_btn.min(14), pal.surface2);
+                                let msg = if matches!(it.kind, crate::fixed::ItemKind::Failed) {
+                                    "Страница не отрисовалась"
+                                } else {
+                                    "Загрузка страницы…"
+                                };
+                                // Подпись держим в видимой части страницы.
+                                let ty = dy.max(ctop);
+                                let th = (dy + dh).min(ctop + ch) - ty;
+                                p.text_center(msg, dx, ty, dw, th.max(0), sans(15, false), pal.muted);
+                            }
+                        }
                     }
                     p.pop_clip(clip);
                     let n = f.page_count().max(1) as i64;
-                    let cur = f.current_page_at(f.scroll, w as f32) as i64;
+                    let cur = f.current_page_at(reader.scroll, w as f32) as i64;
                     let percent = ((cur + 1) * 100 / n).min(100);
                     let info = paging::PageInfo {
                         step: ch as f64,
@@ -1569,59 +1606,82 @@ impl App {
             let Some(reader) = &self.reader else { return };
             let col_w = reader.layout.params.width;
             let col_x = (w - col_w) / 2;
-            let y_off = ctop - reader.scroll.round() as i32;
-            let start = reader.layout.top_line_index(reader.scroll);
+            let sc = self.scale;
+            let dpi = (sc * 96.0).round() as i32;
+            let view_a = (reader.scroll * sc as f64).round() as i32;
+            let view_h = (ch as f32 * sc).round() as i32;
+            let doc_h = (reader.layout.height as f32 * sc).ceil() as i32 + 4;
+            let phys_w = (w as f32 * sc).round() as i32;
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut hs = std::collections::hash_map::DefaultHasher::new();
+                (pal.bg, pal.text, pal.accent, pal.accent_soft).hash(&mut hs);
+                (reader.layout.id, sc.to_bits(), phys_w, col_x, extra_spacing, active_search_line).hash(&mut hs);
+                hs.finish()
+            };
+            let layout = &reader.layout;
+            let notes = &reader.book.notes;
+            // Полотно: текст рисуется в кольцевую поверхность только для открывающихся рядов,
+            // на экран копируется готовый сдвинутый фрагмент.
             let clip = p.push_clip(0, ctop, w, ch);
-            for (rel_idx, line) in reader.layout.lines[start.min(reader.layout.lines.len())..].iter().enumerate() {
-                let line_idx = start + rel_idx;
-                let ly = line.y + y_off;
-                if ly > ctop + ch {
-                    break;
-                }
-                if ly + line.h < ctop {
-                    continue;
-                }
-                let touch_drag = self.dragging && self.store.settings.touch_scroll;
-                if ly < ctop && !touch_drag {
-                    continue;
-                }
-                if active_search_line == Some(line_idx) {
-                    p.round_rect(col_x - 8, ly, col_w + 16, line.h, 4, pal.accent_soft);
-                    p.fill_rect(col_x - 8, ly + 2, 3, (line.h - 4).max(4), pal.accent);
-                }
-                let rel_baseline = line.baseline - line.y;
-                for wd in &line.words {
-                    let key = platform::font_key_for(reader.layout.params.family, wd.px, wd.style.bold, wd.style.italic);
-                    let mut baseline = ly + rel_baseline;
-                    if wd.style.sub {
-                        baseline += wd.px / 3;
-                    } else if wd.style.sup {
-                        baseline -= wd.px / 4;
+            self.canvas.present(p, key, dpi, pal.bg, phys_w, doc_h, view_a, view_h, 0, (ctop as f32 * sc).round() as i32, |cp, da, db| {
+                let ya = (da as f32 / sc - 2.0) as f64;
+                let yb = (db as f32 / sc + 2.0) as i32;
+                let start = layout.top_line_index(ya);
+                for (rel_idx, line) in layout.lines[start.min(layout.lines.len())..].iter().enumerate() {
+                    if line.y > yb {
+                        break;
                     }
-                    let note_match = if !reader.book.notes.is_empty() && (wd.style.underline || wd.style.sup) {
-                        let clean = wd.text.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | '.' | ';'));
-                        if !clean.is_empty() {
-                            reader.book.notes.iter().position(|(nid, _)| {
-                                nid == clean || nid.trim_start_matches(|c: char| !c.is_ascii_digit()) == clean
-                            }).or_else(|| {
-                                clean.parse::<usize>().ok().and_then(|n| if n >= 1 && n <= reader.book.notes.len() { Some(n - 1) } else { None })
-                            })
-                        } else {
-                            None
+                    let line_idx = start + rel_idx;
+                    let ly = line.y;
+                    if active_search_line == Some(line_idx) {
+                        cp.round_rect(col_x - 8, ly, col_w + 16, line.h, 4, pal.accent_soft);
+                        cp.fill_rect(col_x - 8, ly + 2, 3, (line.h - 4).max(4), pal.accent);
+                    }
+                    let rel_baseline = line.baseline - line.y;
+                    for wd in &line.words {
+                        let key = platform::font_key_for(layout.params.family, wd.px, wd.style.bold, wd.style.italic);
+                        let mut baseline = ly + rel_baseline;
+                        if wd.style.sub {
+                            baseline += wd.px / 3;
+                        } else if wd.style.sup {
+                            baseline -= wd.px / 4;
                         }
-                    } else {
-                        None
-                    };
-                    let fg_col = if note_match.is_some() { pal.accent } else { pal.text };
-                    p.word_at_spaced(&wd.text, col_x + wd.x, baseline, key, fg_col, extra_spacing);
-                    if wd.style.underline || note_match.is_some() {
-                        p.fill_rect(col_x + wd.x, baseline + 2, wd.w, 1, fg_col);
+                        let note_match = footnote_index(notes, wd);
+                        let fg_col = if note_match.is_some() { pal.accent } else { pal.text };
+                        cp.word_at_spaced(&wd.text, col_x + wd.x, baseline, key, fg_col, extra_spacing);
+                        if wd.style.underline || note_match.is_some() {
+                            cp.fill_rect(col_x + wd.x, baseline + 2, wd.w, 1, fg_col);
+                        }
+                        if wd.style.strike {
+                            cp.fill_rect(col_x + wd.x, baseline - wd.px / 3, wd.w, 1, pal.text);
+                        }
                     }
-                    if wd.style.strike {
-                        p.fill_rect(col_x + wd.x, baseline - wd.px / 3, wd.w, 1, pal.text);
+                }
+            });
+            // В покое верхняя строка не должна выглядеть «обрезком» под шапкой.
+            if !self.is_scrolling() {
+                let top_idx = layout.top_line_index(reader.scroll);
+                if let Some(l) = layout.lines.get(top_idx) {
+                    if (l.y as f64) < reader.scroll - 0.5 {
+                        let cut = ((l.y + l.h) as f64 - reader.scroll).ceil() as i32;
+                        p.fill_rect(0, ctop, w, cut.clamp(0, ch), pal.bg);
                     }
-                    if let Some(nidx) = note_match {
-                        footnote_hits.push(((col_x + wd.x - 4, ly, wd.w + 8, line.h), nidx));
+                }
+            }
+            // Хит-зоны сносок только для видимых строк (без рисования).
+            if !notes.is_empty() {
+                let y_off = ctop - reader.scroll.round() as i32;
+                let start = layout.top_line_index(reader.scroll);
+                for line in layout.lines[start.min(layout.lines.len())..].iter() {
+                    let ly = line.y + y_off;
+                    if ly > ctop + ch {
+                        break;
+                    }
+                    for wd in &line.words {
+                        if let Some(nidx) = footnote_index(notes, wd) {
+                            footnote_hits.push(((col_x + wd.x - 4, ly, wd.w + 8, line.h), nidx));
+                        }
                     }
                 }
             }
@@ -1651,7 +1711,7 @@ impl App {
             p.fill_rect(0, 0, w, tbh, pal.surface);
             p.fill_rect(0, tbh - 1, w, 1, pal.border);
 
-            let btn_h = if tok.mouse { 32 } else { 42 };
+            let btn_h = if tok.mouse { 32 } else { 48 };
             let by = ((tbh - 3) - btn_h).max(2) / 2;
             let gap = 5;
 
@@ -1730,7 +1790,7 @@ impl App {
             p.fill_rect(0, 0, w, tbh, pal.surface);
             p.fill_rect(0, tbh - 1, w, 1, pal.border);
 
-            let btn_h = if tok.mouse { 34 } else { 46 };
+            let btn_h = if tok.mouse { 34 } else { 48 };
             let by = (tbh - btn_h) / 2;
             let icon_only = w < 660;
 
@@ -1860,6 +1920,8 @@ impl App {
             );
             let cnt_str = if self.search_query.trim().chars().count() < 2 {
                 "—".to_string()
+            } else if self.search_busy {
+                "Поиск…".to_string()
             } else if self.search_hits.is_empty() {
                 "0 совп.".to_string()
             } else {
@@ -2008,12 +2070,10 @@ impl App {
         }
         }
 
-        if panel_open || self.panel_anim > 0.01 {
-            let hits_before = self.hits.len();
+        if panel_open {
             self.paint_sheet(p, pal, tok, &info);
-            if self.panel == Panel::None {
-                self.hits.truncate(hits_before);
-            }
+        } else {
+            self.sheet_seen = Panel::None;
         }
     }
 
@@ -2023,8 +2083,15 @@ impl App {
         let (w, h) = (self.win_w, self.win_h);
         let max_sw = 680.min(w - 24);
         let sx = (w - max_sw) / 2;
-        let shown = if self.panel != Panel::None { self.panel } else { self.panel_shown };
-        let slide = ((1.0 - self.panel_anim).clamp(0.0, 1.0).powi(2) * 48.0) as i32;
+        let shown = self.panel;
+        // Появление шторки: плавный подъём на ~36 px за 220 мс (ease-out cubic).
+        if self.sheet_seen != shown {
+            self.sheet_seen = shown;
+            self.sheet_t0 = std::time::Instant::now();
+        }
+        let t = (self.sheet_t0.elapsed().as_secs_f32() / 0.22).min(1.0);
+        let slide = ((1.0 - t).powi(3) * 36.0).round() as i32;
+        p.scrim(0, tok.top_h, w, h - tok.top_h, pal.overlay, (90.0 * (1.0 - (1.0 - t).powi(3))) as u8);
         let sy = tok.top_h + 8 + slide;
         let sw = max_sw;
         let sh = h - tok.top_h - tok.bottom_h - 16;
@@ -2076,16 +2143,38 @@ impl App {
 
     fn paint_toc(&mut self, p: &Painter, pal: &Palette, tok: UiTokens, rx: i32, rows_top: i32, rw: i32, rows_h: i32) {
         let Some(reader) = &self.reader else { return };
-        let chapters: Vec<String> = reader
-            .book
-            .chapters
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let t = c.title.trim();
-                if t.is_empty() { format!("Глава {}", i + 1) } else { t.to_string() }
-            })
-            .collect();
+        // PDF/DjVu: оглавление берётся из закладок документа (fixed.outline).
+        let fixed_outline: Vec<String> = match reader.fixed.as_ref() {
+            Some(f) => f
+                .outline
+                .iter()
+                .map(|o| {
+                    let t = o.title.trim();
+                    if t.is_empty() { format!("Стр. {}", o.page + 1) } else { t.to_string() }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let fixed_pages: Vec<String> = match reader.fixed.as_ref() {
+            Some(f) if f.outline.is_empty() => (0..f.page_count()).map(|i| format!("Стр. {}", i + 1)).collect(),
+            _ => Vec::new(),
+        };
+        let chapters: Vec<String> = if !fixed_outline.is_empty() {
+            fixed_outline
+        } else if !fixed_pages.is_empty() {
+            fixed_pages
+        } else {
+            reader
+                .book
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let t = c.title.trim();
+                    if t.is_empty() { format!("Глава {}", i + 1) } else { t.to_string() }
+                })
+                .collect()
+        };
         let cur = self.current_chapter_pub();
         let row_h = tok.row_h;
         let content_h = chapters.len() as f64 * row_h as f64;
@@ -2479,12 +2568,15 @@ impl App {
                             let cwid = (cw - 2 * 6) / 3;
                             self.chip(p, pal, tok, x1, cy, cwid, ctrl_h, "−", false, true, visible, Action::PdfZoomOut);
                             let zx = x1 + cwid + 6;
-                            let zlbl = if (s.pdf_zoom - 1.0).abs() < 1e-6 {
+                            let zlbl = if s.pdf_fit_page {
+                                "Целиком".to_string()
+                            } else if (s.pdf_zoom - 1.0).abs() < 1e-6 {
                                 "По ширине".to_string()
                             } else {
                                 format!("×{:.2}", s.pdf_zoom)
                             };
-                            self.chip(p, pal, tok, zx, cy, cwid, ctrl_h, &zlbl, true, false, visible, Action::SetPdfColorMode(s.pdf_color_mode));
+                            // Средняя кнопка переключает «По ширине» ⇄ «Страница целиком».
+                            self.chip(p, pal, tok, zx, cy, cwid, ctrl_h, &zlbl, true, true, visible, Action::TogglePdfFitPage);
                             let zx2 = x1 + 2 * (cwid + 6);
                             self.chip(p, pal, tok, zx2, cy, cwid, ctrl_h, "+", false, true, visible, Action::PdfZoomIn);
                         }
@@ -2595,3 +2687,47 @@ impl App {
 
 #[allow(dead_code)]
 fn _unused(_: Anchor, _: FontKey) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{THEMES, THEME_SHADE_COUNT};
+
+    fn lum(c: u32) -> f64 {
+        let ch = |v: u32| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch((c >> 16) & 0xff) + 0.7152 * ch((c >> 8) & 0xff) + 0.0722 * ch(c & 0xff)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// ТЗ §4.2: у каждой пары «текст/фон» контраст не ниже 4.5:1 (WCAG AA).
+    #[test]
+    fn all_theme_shades_meet_contrast_aa() {
+        let mut bad = Vec::new();
+        for (id, _, _) in THEMES.iter() {
+            for shade in 0..THEME_SHADE_COUNT {
+                let p = palette(id, shade);
+                for (name, fg, bg) in [
+                    ("text/bg", p.text, p.bg),
+                    ("text/surface", p.text, p.surface),
+                    ("muted/bg", p.muted, p.bg),
+                    ("muted/surface", p.muted, p.surface),
+                    ("on_accent/accent", p.on_accent, p.accent),
+                    ("accent/surface", p.accent, p.surface),
+                ] {
+                    let c = contrast(fg, bg);
+                    if c < 4.5 {
+                        bad.push(format!("{} shade {} {}: {:.2}", id, shade, name, c));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "контраст < 4.5:1\n{}", bad.join("\n"));
+    }
+}

@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -15,9 +16,9 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontResourceExW, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, ReleaseDC,
-    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC,
-    SaveDC, SelectObject, SetBkMode, SetMapMode, SetTextCharacterExtra, SetTextColor, SetViewportExtEx,
-    SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    AlphaBlend, BLENDFUNCTION, GetClipBox, GetCharWidth32W, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC,
+    SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetMapMode, SetStretchBltMode, SetTextCharacterExtra, SetTextColor,
+    SetViewportExtEx, SetViewportOrgEx, StretchBlt, SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, HDC, HFONT, MM_ANISOTROPIC, MM_TEXT,
     MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TEXTMETRICW, TRANSPARENT,
@@ -36,10 +37,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageExtraInfo, GetMessageW,
-    GetSystemMetrics, GetWindowLongW, GetWindowPlacement, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowPlacement, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongW, SetWindowPlacement, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HWND_TOP, IDC_ARROW, IDC_HAND, MB_ICONERROR,
-    MB_OK, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SM_DIGITIZER, SM_MAXIMUMTOUCHES, SWP_FRAMECHANGED,
+    MB_OK, MINMAXINFO, MSG, PM_REMOVE, WM_QUIT, SM_CXSCREEN, SM_CYSCREEN, SM_DIGITIZER, SM_MAXIMUMTOUCHES, SWP_FRAMECHANGED,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
@@ -70,6 +71,10 @@ pub enum Event {
     Char(char),
     DropFiles(Vec<String>),
     Timer(usize),
+    /// Кадр анимации (по вертикальной синхронизации) — вызывается только пока есть движение.
+    Frame,
+    /// Фоновый поток закончил работу (страница PDF/DjVu отрисована): нужна перерисовка.
+    Wake,
     UpdateFound(bool),
     UpdateInstalled(bool),
     CloseRequested,
@@ -114,13 +119,42 @@ fn is_touch_event() -> bool {
 thread_local! {
     static FONTS: RefCell<HashMap<FontKey, usize>> = RefCell::new(HashMap::new());
     static METRICS_CACHE: RefCell<HashMap<FontKey, (i32, i32)>> = RefCell::new(HashMap::new());
-    static WIDTH_CACHE: RefCell<HashMap<(FontKey, String), i32>> = RefCell::new(HashMap::new());
+    static CHAR_CACHE: RefCell<HashMap<u64, i32, BuildHasherDefault<IdentityHasher>>> = RefCell::new(HashMap::default());
+    static WIDTH_CACHE: RefCell<HashMap<u64, i32, BuildHasherDefault<IdentityHasher>>> = RefCell::new(HashMap::default());
     static MEASURE_DC: RefCell<usize> = RefCell::new(0);
     static BRUSHES: RefCell<HashMap<u32, usize>> = RefCell::new(HashMap::new());
     static ICONS: RefCell<HashMap<String, Option<Image>>> = RefCell::new(HashMap::new());
 }
 
-const MAX_WIDTH_CACHE: usize = 12_000;
+/// Кэш ширин слов: 64-битный ключ (шрифт + текст) без аллокаций на каждый запрос.
+const MAX_WIDTH_CACHE: usize = 250_000;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+fn width_key(key: FontKey, text: &str, extra: i32) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let head = (key.family as u64) | ((key.px as u64 & 0xffff) << 8) | ((key.bold as u64) << 28) | ((key.italic as u64) << 29) | ((extra as u64 & 0xff) << 32);
+    h = (h ^ head).wrapping_mul(0x100000001b3);
+    for b in text.as_bytes() {
+        h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
+    h ^ (h >> 29)
+}
 
 const FONT_FILES: [(&str, &[u8]); 8] = [
     ("ptserif-regular.ttf", include_bytes!("../assets/fonts/ttf/PT_Serif-Web-Regular.ttf")),
@@ -332,26 +366,40 @@ pub fn set_measure_letter_spacing(px: i32) {
         if *cur != px {
             *cur = px;
             WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+            CHAR_CACHE.with(|c| c.borrow_mut().clear());
         }
     });
 }
 
-/// Ширина строки в логических пикселях (с кэшированием частых слов для быстрой вёрстки).
-pub fn measure_text(key: FontKey, text: &str) -> i32 {
-    if text.is_empty() {
-        return 0;
+/// Ширина одного символа (продвижение, как у TextOut) — GetCharWidth32W один раз на символ и шрифт.
+fn char_width(dc: HDC, key: FontKey, ch: u16) -> i32 {
+    let head = (key.family as u64) | ((key.px as u64 & 0xffff) << 8) | ((key.bold as u64) << 28) | ((key.italic as u64) << 29);
+    let ck = head | ((ch as u64) << 32);
+    if let Some(w) = CHAR_CACHE.with(|c| c.borrow().get(&ck).copied()) {
+        return w;
     }
-    let extra = MEASURE_SPACING.with(|s| *s.borrow());
-    let cacheable = text.len() <= 32;
-    if cacheable {
-        let hit = WIDTH_CACHE.with(|c| c.borrow().get(&(key, text.to_string())).copied());
-        if let Some(w) = hit {
-            return w;
-        }
+    let mut w = 0i32;
+    unsafe {
+        let font = get_font(key);
+        let old = SelectObject(dc, font as _);
+        GetCharWidth32W(dc, ch as u32, ch as u32, &mut w);
+        SelectObject(dc, old);
     }
+    CHAR_CACHE.with(|c| c.borrow_mut().insert(ck, w));
+    w
+}
+
+/// Ширина строки без кэша слов: сумма продвижений символов (быстро), для редких
+/// символов вне BMP — системное измерение строки.
+fn measure_uncached(key: FontKey, text: &str, extra: i32) -> i32 {
     let dc = measure_dc();
     let w = wide_no_nul(text);
-    let cx = unsafe {
+    let has_pairs = w.iter().any(|u| (0xD800..0xE000).contains(u));
+    if !has_pairs {
+        let sum: i32 = w.iter().map(|&u| char_width(dc, key, u)).sum();
+        return sum + extra * w.len() as i32;
+    }
+    unsafe {
         let font = get_font(key);
         let old = SelectObject(dc, font as _);
         if extra != 0 {
@@ -364,14 +412,31 @@ pub fn measure_text(key: FontKey, text: &str) -> i32 {
         }
         SelectObject(dc, old);
         size.cx
-    };
+    }
+}
+
+/// Ширина строки в логических пикселях (с кэшированием частых слов для быстрой вёрстки).
+pub fn measure_text(key: FontKey, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let extra = MEASURE_SPACING.with(|s| *s.borrow());
+    let cacheable = text.len() <= 48;
+    let ckey = if cacheable { width_key(key, text, extra) } else { 0 };
+    if cacheable {
+        let hit = WIDTH_CACHE.with(|c| c.borrow().get(&ckey).copied());
+        if let Some(w) = hit {
+            return w;
+        }
+    }
+    let cx = measure_uncached(key, text, extra);
     if cacheable {
         WIDTH_CACHE.with(|c| {
             let mut m = c.borrow_mut();
             if m.len() >= MAX_WIDTH_CACHE {
                 m.clear();
             }
-            m.insert((key, text.to_string()), cx);
+            m.insert(ckey, cx);
         });
     }
     cx
@@ -440,6 +505,24 @@ pub struct Painter {
     pub scale: f32,
 }
 
+thread_local! {
+    static TINTED_CACHE: RefCell<HashMap<(String, i32, i32, u32), *mut c_void>> = RefCell::new(HashMap::new());
+    static GP_GRAPHICS: RefCell<(isize, *mut c_void)> = RefCell::new((0, ptr::null_mut()));
+    static GP_BRUSH: RefCell<HashMap<u32, *mut c_void>> = RefCell::new(HashMap::new());
+    static GP_PEN: RefCell<HashMap<(u32, i32), *mut c_void>> = RefCell::new(HashMap::new());
+}
+
+fn reset_gp_graphics() {
+    GP_GRAPHICS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if !st.1.is_null() {
+            unsafe { GdipDeleteGraphics(st.1); }
+        }
+        st.0 = 0;
+        st.1 = ptr::null_mut();
+    });
+}
+
 impl Painter {
     fn brush(&self, color: u32) -> usize {
         BRUSHES.with(|b| {
@@ -465,14 +548,38 @@ impl Painter {
 
     /// Рисование GDI+ в координатах устройства: на время вызова DC переводится
     /// в MM_TEXT, иначе GDI+ сам применит масштаб MM_ANISOTROPIC повторно.
+    /// Graphics для одного и того же HDC переиспользуется между вызовами.
     fn with_gp_device(&self, f: impl FnOnce(*mut c_void)) {
         unsafe {
             let saved = SaveDC(self.hdc);
             SetMapMode(self.hdc, MM_TEXT);
-            let mut g: *mut c_void = ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut g) == 0 && !g.is_null() {
+            let g = GP_GRAPHICS.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if st.0 != self.hdc as isize || st.1.is_null() {
+                    if !st.1.is_null() {
+                        GdipDeleteGraphics(st.1);
+                    }
+                    let mut ng: *mut c_void = ptr::null_mut();
+                    if GdipCreateFromHDC(self.hdc, &mut ng) == 0 && !ng.is_null() {
+                        GdipSetSmoothingMode(ng, 4 /* AntiAlias */);
+                        GdipSetPixelOffsetMode(ng, 4 /* Half */);
+                        GdipSetInterpolationMode(ng, 0 /* Default */);
+                    }
+                    st.0 = self.hdc as isize;
+                    st.1 = ng;
+                }
+                st.1
+            });
+            if !g.is_null() {
+                // GDI+ не знает об отсечении HDC (push_clip): переносим текущий прямоугольник
+                // отсечения, иначе скруглённые фигуры и картинки вылезают за прокручиваемые области.
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if GetClipBox(self.hdc, &mut rc) != 0 {
+                    GdipSetClipRectI(g, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, 0 /* Replace */);
+                } else {
+                    GdipResetClip(g);
+                }
                 f(g);
-                GdipDeleteGraphics(g);
             }
             RestoreDC(self.hdc, saved);
         }
@@ -503,17 +610,28 @@ impl Painter {
             }
             GdipClosePathFigure(path);
             if let Some(col) = fill {
-                let mut br: *mut c_void = ptr::null_mut();
-                if GdipCreateSolidFill(0xFF00_0000 | col, &mut br) == 0 && !br.is_null() {
+                let br = GP_BRUSH.with(|c| {
+                    let mut m = c.borrow_mut();
+                    *m.entry(col).or_insert_with(|| {
+                        let mut b: *mut c_void = ptr::null_mut();
+                        if GdipCreateSolidFill(0xFF00_0000 | col, &mut b) != 0 { ptr::null_mut() } else { b }
+                    })
+                });
+                if !br.is_null() {
                     GdipFillPath(g, br, path);
-                    GdipDeleteBrush(br);
                 }
             }
             if let Some((col, thickness)) = stroke {
-                let mut pen: *mut c_void = ptr::null_mut();
-                if GdipCreatePen1(0xFF00_0000 | col, thickness.max(1.0), 2 /* UnitPixel */, &mut pen) == 0 && !pen.is_null() {
+                let t_i = (thickness.max(1.0).round() as i32).max(1);
+                let pen = GP_PEN.with(|c| {
+                    let mut m = c.borrow_mut();
+                    *m.entry((col, t_i)).or_insert_with(|| {
+                        let mut p: *mut c_void = ptr::null_mut();
+                        if GdipCreatePen1(0xFF00_0000 | col, t_i as f32, 2 /* UnitPixel */, &mut p) != 0 { ptr::null_mut() } else { p }
+                    })
+                });
+                if !pen.is_null() {
                     GdipDrawPath(g, pen, path);
-                    GdipDeletePen(pen);
                 }
             }
             GdipDeletePath(path);
@@ -707,6 +825,8 @@ extern "system" {
     fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut c_void) -> i32;
     fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
     fn GdipSetInterpolationMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipSetClipRectI(graphics: *mut c_void, x: i32, y: i32, w: i32, h: i32, mode: i32) -> i32;
+    fn GdipResetClip(graphics: *mut c_void) -> i32;
     fn GdipCreateImageAttributes(attrs: *mut *mut c_void) -> i32;
     fn GdipDisposeImageAttributes(attrs: *mut c_void) -> i32;
     fn GdipSetImageAttributesColorMatrix(
@@ -717,6 +837,7 @@ extern "system" {
         gray_matrix: *const ColorMatrix,
         flags: i32,
     ) -> i32;
+    fn GdipDrawImageRectI(graphics: *mut c_void, image: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
     fn GdipDrawImageRectRectI(
         graphics: *mut c_void,
         image: *mut c_void,
@@ -741,16 +862,15 @@ extern "system" {
     fn GdipAddPathArc(path: *mut c_void, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
     fn GdipAddPathEllipse(path: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32;
     fn GdipCreateSolidFill(argb: u32, brush: *mut *mut c_void) -> i32;
-    fn GdipDeleteBrush(brush: *mut c_void) -> i32;
     fn GdipFillPath(graphics: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
     fn GdipCreatePen1(argb: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
-    fn GdipDeletePen(pen: *mut c_void) -> i32;
     fn GdipDrawPath(graphics: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
 }
 
 static GDIP_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn init_gdiplus() {
+/// Запуск GDI+. Должен идти раньше загрузки pdfium (она сама стартует GDI+ и иначе ломает наш).
+pub fn init_gdiplus() {
     if GDIP_TOKEN.load(Ordering::Relaxed) != 0 {
         return;
     }
@@ -910,35 +1030,6 @@ impl Painter {
         });
     }
 
-    /// Рисует буфер BGRA (страница PDF/DjVu) с источником в пикселях
-    /// `(sx, sy, sw, sh)` и назначением в логических координатах.
-    pub fn draw_bgra(&self, px: &[u8], w: i32, h: i32, src: (i32, i32, i32, i32), dst: (i32, i32, i32, i32)) {
-        let (sx, sy, sw, sh) = src;
-        let (x, y, dw, dh) = dst;
-        if w <= 0 || h <= 0 || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || px.len() < (w * h * 4) as usize {
-            return;
-        }
-        let s = self.scale;
-        let (dx, dy, dwd, dhd) = (
-            (x as f32 * s).round() as i32,
-            (y as f32 * s).round() as i32,
-            (dw as f32 * s).round().max(1.0) as i32,
-            (dh as f32 * s).round().max(1.0) as i32,
-        );
-        let mut bmp: *mut c_void = ptr::null_mut();
-        let st = unsafe {
-            GdipCreateBitmapFromScan0(w, h, w * 4, 0x0026200A /* PixelFormat32bppARGB */, px.as_ptr() as *mut u8, &mut bmp)
-        };
-        if st != 0 || bmp.is_null() {
-            return;
-        }
-        self.with_gp_device(|g| unsafe {
-            GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-            GdipDrawImageRectRectI(g, bmp, dx, dy, dwd, dhd, sx, sy, sw, sh, 2 /* UnitPixel */, ptr::null(), ptr::null(), ptr::null());
-            GdipDisposeImage(bmp);
-        });
-    }
-
     /// Рисует PNG-иконку из слота `assets/icons/<name>.png` с перекраской в `tint_color`
     /// по альфа-маске (ColorMatrix — один набор иконок для всех светлых и тёмных тем).
     /// Возвращает `true`, если PNG найден и нарисован; `false` — нужно нарисовать векторный фолбэк.
@@ -946,47 +1037,313 @@ impl Painter {
         if size <= 0 {
             return false;
         }
-        ICONS.with(|cache| {
+        let s = self.scale;
+        let px = (size as f32 * s).round().max(1.0) as i32;
+        let scale_key = (s * 100.0).round() as i32;
+        let key = (name.to_string(), size, scale_key, tint_color);
+        // Иконка перекрашивается и масштабируется один раз, дальше каждый кадр — простой блит 1:1.
+        let bmp = TINTED_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if !cache.contains_key(name) {
-                let loaded = resolve_icon_path(name).and_then(|p| load_image(&p));
-                cache.insert(name.to_string(), loaded);
+            if let Some(v) = cache.get(&key) {
+                return *v;
             }
-            let Some(Some(img)) = cache.get(name) else {
-                return false;
-            };
-            let r = ((tint_color >> 16) & 0xff) as f32 / 255.0;
-            let g_col = ((tint_color >> 8) & 0xff) as f32 / 255.0;
-            let b = (tint_color & 0xff) as f32 / 255.0;
-            // Заменяет RGB на целевой цвет, сохраняя альфа-канал прозрачной PNG-иконки.
-            let cm = ColorMatrix {
-                m: [
-                    [0.0, 0.0, 0.0, 0.0, 0.0],
-                    [0.0, 0.0, 0.0, 0.0, 0.0],
-                    [0.0, 0.0, 0.0, 0.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0, 0.0],
-                    [r, g_col, b, 0.0, 1.0],
-                ],
-            };
-            let s = self.scale;
-            let (dx, dy, dw, dh) = (
-                (x as f32 * s).round() as i32,
-                (y as f32 * s).round() as i32,
-                (size as f32 * s).round().max(1.0) as i32,
-                (size as f32 * s).round().max(1.0) as i32,
-            );
-            let mut ok = false;
-            self.with_gp_device(|g| unsafe {
-                let mut attrs: *mut c_void = ptr::null_mut();
-                if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
-                    GdipSetImageAttributesColorMatrix(attrs, 1 /* Bitmap */, 1, &cm, ptr::null(), 0);
-                    GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
-                    ok = GdipDrawImageRectRectI(g, img.ptr, dx, dy, dw, dh, 0, 0, img.w, img.h, 2, attrs, ptr::null(), ptr::null()) == 0;
-                    GdipDisposeImageAttributes(attrs);
+            let src = ICONS.with(|c| {
+                let mut c = c.borrow_mut();
+                if !c.contains_key(name) {
+                    let loaded = resolve_icon_path(name).and_then(|p| load_image(&p));
+                    c.insert(name.to_string(), loaded);
                 }
+                c.get(name).and_then(|o| o.as_ref()).map(|i| (i.ptr, i.w, i.h))
             });
-            ok
-        })
+            let result = match src {
+                Some((src_ptr, sw, sh)) => unsafe {
+                    init_gdiplus();
+                    let r = ((tint_color >> 16) & 0xff) as f32 / 255.0;
+                    let g_col = ((tint_color >> 8) & 0xff) as f32 / 255.0;
+                    let b = (tint_color & 0xff) as f32 / 255.0;
+                    let cm = ColorMatrix {
+                        m: [
+                            [0.0, 0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0, 0.0],
+                            [r, g_col, b, 0.0, 1.0],
+                        ],
+                    };
+                    let mut dst: *mut c_void = ptr::null_mut();
+                    let mut out: *mut c_void = ptr::null_mut();
+                    if GdipCreateBitmapFromScan0(px, px, 0, 0x26200A, ptr::null_mut(), &mut dst) == 0 && !dst.is_null() {
+                        let mut g: *mut c_void = ptr::null_mut();
+                        if GdipGetImageGraphicsContext(dst, &mut g) == 0 && !g.is_null() {
+                            GdipSetInterpolationMode(g, 7 /* HighQualityBicubic */);
+                            let mut attrs: *mut c_void = ptr::null_mut();
+                            if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
+                                GdipSetImageAttributesColorMatrix(attrs, 1 /* Bitmap */, 1, &cm, ptr::null(), 0);
+                                GdipDrawImageRectRectI(g, src_ptr, 0, 0, px, px, 0, 0, sw, sh, 2, attrs, ptr::null(), ptr::null());
+                                GdipDisposeImageAttributes(attrs);
+                                out = dst;
+                            } else {
+                                GdipDisposeImage(dst);
+                            }
+                            GdipDeleteGraphics(g);
+                        } else {
+                            GdipDisposeImage(dst);
+                        }
+                    }
+                    out
+                },
+                None => ptr::null_mut(),
+            };
+            if !result.is_null() {
+                cache.insert(key, result);
+            }
+            result
+        });
+        if bmp.is_null() {
+            return false;
+        }
+        let (dx, dy) = ((x as f32 * s).round() as i32, (y as f32 * s).round() as i32);
+        let mut ok = false;
+        self.with_gp_device(|g| unsafe {
+            GdipSetInterpolationMode(g, 5 /* NearestNeighbor */);
+            ok = GdipDrawImageRectI(g, bmp, dx, dy, px, px) == 0;
+            GdipSetInterpolationMode(g, 0 /* Default */);
+        });
+        ok
+    }
+}
+
+// ---------------------------------------------------------------- растры и кадровые поверхности
+
+fn bgra_info(w: i32, h: i32) -> BITMAPINFO {
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // сверху вниз
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    bmi
+}
+
+/// Дескриптор растра для рисования (копируемый, без владения).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BitmapRef {
+    pub hbm: isize,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// DIB-секция BGRA. Создаётся в любом потоке (в том числе фоновом рендере),
+/// рисуется на UI-потоке через `BitBlt` без пересчёта пикселей.
+pub struct Bitmap {
+    pub w: i32,
+    pub h: i32,
+    hbm: isize,
+}
+
+impl Bitmap {
+    pub fn from_bgra(w: i32, h: i32, px: &[u8]) -> Option<Bitmap> {
+        if w <= 0 || h <= 0 || px.len() < (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        unsafe {
+            let bmi = bgra_info(w, h);
+            let mut bits: *mut c_void = ptr::null_mut();
+            let dib = CreateDIBSection(ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                return None;
+            }
+            ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, (w as usize) * (h as usize) * 4);
+            Some(Bitmap { w, h, hbm: dib as isize })
+        }
+    }
+
+    pub fn as_ref(&self) -> BitmapRef {
+        BitmapRef { hbm: self.hbm, w: self.w, h: self.h }
+    }
+
+    pub fn bytes(&self) -> usize {
+        (self.w as usize) * (self.h as usize) * 4
+    }
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        if self.hbm != 0 {
+            unsafe {
+                DeleteObject(self.hbm as _);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SRC_DC: RefCell<usize> = const { RefCell::new(0) };
+}
+
+fn src_dc() -> HDC {
+    SRC_DC.with(|d| {
+        let mut d = d.borrow_mut();
+        if *d == 0 {
+            *d = unsafe { CreateCompatibleDC(ptr::null_mut()) } as usize;
+        }
+        *d as HDC
+    })
+}
+
+/// Внеэкранная поверхность (DC + DIB): используется как кольцевой буфер полотна книги.
+pub struct Surface {
+    pub w: i32,
+    pub h: i32,
+    dc: HDC,
+    dib: isize,
+    old: isize,
+}
+
+impl Surface {
+    pub fn new(w: i32, h: i32) -> Option<Surface> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        unsafe {
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let bmi = bgra_info(w, h);
+            let mut bits: *mut c_void = ptr::null_mut();
+            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if dib.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, dib as _);
+            Some(Surface { w, h, dc, dib: dib as isize, old: old as isize })
+        }
+    }
+
+    /// Готовит строки `[ring_a, ring_a+len)` поверхности к рисованию в логических координатах:
+    /// заливает фоном, ставит отсечение и смещение так, что логическая точка документа
+    /// с физическим рядом `d` попадает в ряд `d + vorg` поверхности.
+    pub fn rows_painter(&self, ring_a: i32, len: i32, vorg: i32, dpi: i32, bg: u32) -> Painter {
+        let p = Painter { hdc: self.dc, scale: dpi as f32 / 96.0 };
+        unsafe {
+            SetMapMode(self.dc, MM_TEXT);
+            SetViewportOrgEx(self.dc, 0, 0, ptr::null_mut());
+            SelectClipRgn(self.dc, ptr::null_mut());
+            IntersectClipRect(self.dc, 0, ring_a, self.w, ring_a + len);
+            p.fill_rect(0, ring_a, self.w, len, bg);
+            SetMapMode(self.dc, MM_ANISOTROPIC);
+            SetWindowExtEx(self.dc, 96, 96, ptr::null_mut());
+            SetViewportExtEx(self.dc, dpi, dpi, ptr::null_mut());
+            SetViewportOrgEx(self.dc, 0, vorg, ptr::null_mut());
+        }
+        p
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old as _);
+            DeleteObject(self.dib as _);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    /// DIB 1×1 для полупрозрачной заливки (затемнение под шторками и диалогами).
+    static SCRIM: RefCell<(usize, usize, usize, u32)> = const { RefCell::new((0, 0, 0, 0)) };
+}
+
+impl Painter {
+    /// Полупрозрачная заливка прямоугольника (логические координаты): `alpha` 0..255.
+    pub fn scrim(&self, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) {
+        if w <= 0 || h <= 0 || alpha == 0 {
+            return;
+        }
+        let s = self.scale;
+        let (dx, dy, dw, dh) = (
+            (x as f32 * s).round() as i32,
+            (y as f32 * s).round() as i32,
+            (w as f32 * s).round() as i32,
+            (h as f32 * s).round() as i32,
+        );
+        unsafe {
+            let (dc, bits_hbm) = SCRIM.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.0 == 0 {
+                    let dc = CreateCompatibleDC(ptr::null_mut());
+                    let bmi = bgra_info(1, 1);
+                    let mut bits: *mut c_void = ptr::null_mut();
+                    let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                    SelectObject(dc, dib as _);
+                    *c = (dc as usize, dib as usize, bits as usize, 0xFFFF_FFFF);
+                }
+                if c.3 != color {
+                    let px = c.2 as *mut u8;
+                    if !px.is_null() {
+                        *px = (color & 0xff) as u8;
+                        *px.add(1) = ((color >> 8) & 0xff) as u8;
+                        *px.add(2) = ((color >> 16) & 0xff) as u8;
+                        *px.add(3) = 0;
+                    }
+                    c.3 = color;
+                }
+                (c.0, c.1)
+            });
+            let _ = bits_hbm;
+            let saved = SaveDC(self.hdc);
+            SetMapMode(self.hdc, MM_TEXT);
+            SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+            let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
+            AlphaBlend(self.hdc, dx, dy, dw, dh, dc as HDC, 0, 0, 1, 1, bf);
+            RestoreDC(self.hdc, saved);
+        }
+    }
+
+    /// Копирует строки поверхности в физические координаты целевого DC (1:1, без масштабирования).
+    pub fn blit_surface(&self, s: &Surface, src_row: i32, rows: i32, dst_x: i32, dst_y: i32) {
+        if rows <= 0 {
+            return;
+        }
+        unsafe {
+            let saved = SaveDC(self.hdc);
+            SetMapMode(self.hdc, MM_TEXT);
+            SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+            // Координаты источника задаются в системе его DC: возвращаем её в пиксели.
+            SetMapMode(s.dc, MM_TEXT);
+            SetViewportOrgEx(s.dc, 0, 0, ptr::null_mut());
+            BitBlt(self.hdc, dst_x, dst_y, s.w, rows, s.dc, 0, src_row, SRCCOPY);
+            RestoreDC(self.hdc, saved);
+        }
+    }
+
+    /// Рисует область растра `src` (пиксели) в прямоугольник `dst` (физические пиксели).
+    /// При совпадении размеров — прямой `BitBlt`; иначе `StretchBlt` с HALFTONE.
+    pub fn blit_bitmap(&self, b: BitmapRef, src: (i32, i32, i32, i32), dst: (i32, i32, i32, i32)) {
+        let (sx, sy, sw, sh) = src;
+        let (dx, dy, dw, dh) = dst;
+        if b.hbm == 0 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+            return;
+        }
+        unsafe {
+            let sdc = src_dc();
+            let old = SelectObject(sdc, b.hbm as _);
+            let saved = SaveDC(self.hdc);
+            SetMapMode(self.hdc, MM_TEXT);
+            SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+            if sw == dw && sh == dh {
+                BitBlt(self.hdc, dx, dy, dw, dh, sdc, sx, sy, SRCCOPY);
+            } else {
+                SetStretchBltMode(self.hdc, 4 /* HALFTONE */);
+                StretchBlt(self.hdc, dx, dy, dw, dh, sdc, sx, sy, sw, sh, SRCCOPY);
+            }
+            RestoreDC(self.hdc, saved);
+            SelectObject(sdc, old);
+        }
     }
 }
 
@@ -1011,6 +1368,17 @@ fn dispatch(ev: Event) {
 /// Сообщения из фоновых потоков: проверка и установка обновления.
 pub const WM_APP_UPDATE: u32 = 0x8000 + 1;
 pub const WM_APP_UPDATE_INSTALLED: u32 = 0x8000 + 2;
+pub const WM_APP_WAKE: u32 = 0x8000 + 3;
+
+/// Будит окно из фонового потока (результат рендера страницы готов).
+pub fn post_wake() {
+    unsafe {
+        let hwnd = HWND_MAIN;
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, WM_APP_WAKE, 0, 0);
+        }
+    }
+}
 
 pub fn post_update_found(found: bool) {
     unsafe {
@@ -1054,6 +1422,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_UPDATE_INSTALLED => {
             dispatch(Event::UpdateInstalled(wparam != 0));
+            0
+        }
+        WM_APP_WAKE => {
+            dispatch(Event::Wake);
             0
         }
         WM_PAINT => {
@@ -1204,6 +1576,41 @@ fn snapshot(path: &str, pw: i32, ph: i32, dpi: i32) {
             SetWindowExtEx(mem, 96, 96, ptr::null_mut());
             SetViewportExtEx(mem, dpi, dpi, ptr::null_mut());
             let mut painter = Painter { hdc: mem, scale: dpi as f32 / 96.0 };
+            // Для PDF/DjVu страницы рисуются в фоне: даём движку время (MR_SNAPSHOT_WAIT, мс).
+            let wait_ms: u64 = std::env::var("MR_SNAPSHOT_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let t0 = std::time::Instant::now();
+            while (t0.elapsed().as_millis() as u64) < wait_ms {
+                app.paint(&mut painter);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // Замер плавности: MR_BENCH=<кадров> — прокрутка колесом, время кадра (рисование) в мс.
+            if let Some(frames) = std::env::var("MR_BENCH").ok().and_then(|v| v.parse::<usize>().ok()) {
+                for bypass in [false, true] {
+                    crate::canvas::BYPASS.store(bypass, Ordering::Relaxed);
+                    let mut times: Vec<f64> = Vec::new();
+                    for i in 0..frames {
+                        if i % 12 == 0 && std::env::var_os("MR_BENCH_STILL").is_none() {
+                            app.on_event(Event::Wheel(-360));
+                        }
+                        app.on_event(Event::Frame);
+                        let t = std::time::Instant::now();
+                        app.paint(&mut painter);
+                        times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let avg: f64 = times.iter().sum::<f64>() / times.len() as f64;
+                    eprintln!(
+                        "bench {}: frames={} avg={:.2}ms p95={:.2}ms max={:.2}ms",
+                        if bypass { "без кэша (как раньше)" } else { "с полотном" },
+                        times.len(),
+                        avg,
+                        times[(times.len() as f64 * 0.95) as usize],
+                        times[times.len() - 1]
+                    );
+                }
+                crate::canvas::BYPASS.store(false, Ordering::Relaxed);
+            }
             app.paint(&mut painter);
             SetMapMode(mem, MM_TEXT);
             let src = std::slice::from_raw_parts(bits as *const u8, (pw * ph * 4) as usize);
@@ -1237,6 +1644,8 @@ fn snapshot(path: &str, pw: i32, ph: i32, dpi: i32) {
 /// Переиспользуемый буфер кадра: (ширина, высота, memDC, DIB, старый объект).
 static mut BACKBUF: (i32, i32, isize, isize, isize) = (0, 0, 0, 0, 0);
 
+static LAST_CLIENT: (std::sync::atomic::AtomicI32, std::sync::atomic::AtomicI32) = (std::sync::atomic::AtomicI32::new(0), std::sync::atomic::AtomicI32::new(0));
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
@@ -1245,11 +1654,14 @@ fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &mut rc);
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
+        LAST_CLIENT.0.store(w, Ordering::Relaxed);
+        LAST_CLIENT.1.store(h, Ordering::Relaxed);
         if w > 0 && h > 0 {
             let bb = ptr::addr_of_mut!(BACKBUF);
             let mut st = *bb;
             if st.0 != w || st.1 != h || st.2 == 0 {
                 if st.2 != 0 {
+                    reset_gp_graphics();
                     SelectObject(st.2 as _, st.4 as _);
                     DeleteObject(st.3 as _);
                     DeleteDC(st.2 as _);
@@ -1300,13 +1712,12 @@ fn paint(hwnd: HWND) {
     }
 }
 
-pub fn run(mut app: App) {
+pub fn run(app: App) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     init_fonts();
     set_timer_precise();
-    app.startup();
 
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
     let class_name = to_wide("MiniReaderWindow");
@@ -1334,6 +1745,7 @@ pub fn run(mut app: App) {
         APP_PTR.store(ptr, Ordering::Relaxed);
 
         if let Some(spec) = std::env::var_os("MR_SNAPSHOT") {
+            (*ptr).startup();
             let parts: Vec<String> = spec.to_string_lossy().split(',').map(|s| s.trim().to_string()).collect();
             if parts.len() >= 4 {
                 let w: i32 = parts[1].parse().unwrap_or(1200);
@@ -1377,14 +1789,106 @@ pub fn run(mut app: App) {
         if dpi > 0 {
             dispatch(Event::DpiChanged(dpi, None));
         }
+        // Окно сразу показывает библиотеку; открытие последней книги (разбор, вёрстка, PDF)
+        // идёт уже после первого кадра — без «пустого» ожидания запуска.
+        UpdateWindow(hwnd);
+        (*ptr).startup();
+        InvalidateRect(hwnd, ptr::null(), 0);
         UpdateWindow(hwnd);
 
+        // Цикл сообщений. Пока идёт анимация, кадры ведутся по вертикальной синхронизации
+        // (DwmFlush): без WM_TIMER-дрожи и без ожидания низкоприоритетного WM_PAINT.
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        // Диагностика плавности (MR_FRAMELOG=1): интервалы между кадрами анимации → stderr при выходе.
+        let framelog = std::env::var_os("MR_FRAMELOG").is_some();
+        let mut frame_dts: Vec<f64> = Vec::new();
+        let mut work_ms: Vec<f64> = Vec::new();
+        let mut parts: Vec<(f64, f64, f64)> = Vec::new();
+        let mut last_frame: Option<std::time::Instant> = None;
+        'main: loop {
+            let animating = {
+                let p = APP_PTR.load(Ordering::Relaxed);
+                !p.is_null() && (*p).wants_frame()
+            };
+            if animating {
+                let frame_start = std::time::Instant::now();
+                if framelog {
+                    if let Some(l) = last_frame {
+                        frame_dts.push(frame_start.duration_since(l).as_secs_f64() * 1000.0);
+                    }
+                    last_frame = Some(frame_start);
+                }
+                // WM_PAINT (0x000F) здесь не обрабатываем: кадр рисуется ровно один раз ниже,
+                // иначе каждое событие ввода давало бы лишнюю отрисовку внутри цикла выборки.
+                loop {
+                    let got = PeekMessageW(&mut msg, ptr::null_mut(), 0, 0x000E, PM_REMOVE) != 0
+                        || PeekMessageW(&mut msg, ptr::null_mut(), 0x0010, 0xFFFF, PM_REMOVE) != 0;
+                    if !got {
+                        break;
+                    }
+                    if msg.message == WM_QUIT {
+                        break 'main;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let t_a = frame_start.elapsed().as_secs_f64() * 1000.0;
+                dispatch(Event::Frame);
+                let t_b = frame_start.elapsed().as_secs_f64() * 1000.0;
+                UpdateWindow(hwnd);
+                if framelog {
+                    let t_c = frame_start.elapsed().as_secs_f64() * 1000.0;
+                    parts.push((t_a, t_b - t_a, t_c - t_b));
+                    work_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
+                }
+                DwmFlush();
+                // Если композитор не блокирует (свёрнутое окно, отключён DWM) — не крутим CPU впустую.
+                if frame_start.elapsed() < std::time::Duration::from_millis(4) {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            } else {
+                last_frame = None;
+                if GetMessageW(&mut msg, ptr::null_mut(), 0, 0) <= 0 {
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
+        if framelog && !frame_dts.is_empty() {
+            frame_dts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = frame_dts.len();
+            eprintln!(
+                "frames={} median={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms",
+                n,
+                frame_dts[n / 2],
+                frame_dts[(n as f64 * 0.95) as usize],
+                frame_dts[((n as f64 * 0.99) as usize).min(n - 1)],
+                frame_dts[n - 1]
+            );
+        }
+        if framelog && !work_ms.is_empty() {
+            work_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = work_ms.len();
+            eprintln!(
+                "work(msg+tick+paint+present): median={:.2}ms p95={:.2}ms max={:.2}ms",
+                work_ms[n / 2],
+                work_ms[(n as f64 * 0.95) as usize],
+                work_ms[n - 1]
+            );
+            let mut a: Vec<f64> = parts.iter().map(|p| p.0).collect();
+            let mut b: Vec<f64> = parts.iter().map(|p| p.1).collect();
+            let mut c: Vec<f64> = parts.iter().map(|p| p.2).collect();
+            for v in [&mut a, &mut b, &mut c] {
+                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            }
+            let q = |v: &Vec<f64>, f: f64| v[((v.len() as f64 * f) as usize).min(v.len() - 1)];
+            eprintln!("messages p50={:.2} p95={:.2} max={:.2}", q(&a, 0.5), q(&a, 0.95), q(&a, 1.0));
+            eprintln!("tick     p50={:.2} p95={:.2} max={:.2}", q(&b, 0.5), q(&b, 0.95), q(&b, 1.0));
+            eprintln!("paint    p50={:.2} p95={:.2} max={:.2}", q(&c, 0.5), q(&c, 0.95), q(&c, 1.0));
+            eprintln!("client {}x{}", LAST_CLIENT.0.load(Ordering::Relaxed), LAST_CLIENT.1.load(Ordering::Relaxed));
+        }
         let app = Box::from_raw(ptr);
         app.shutdown();
         APP_PTR.store(ptr::null_mut(), Ordering::Relaxed);
@@ -1440,27 +1944,14 @@ pub fn kill_timer() {
     }
 }
 
-pub fn set_anim_timer(ms: u32) {
-    unsafe {
-        let hwnd = HWND_MAIN;
-        if !hwnd.is_null() {
-            SetTimer(hwnd, 2, ms, None);
-        }
-    }
-}
-
-pub fn kill_anim_timer() {
-    unsafe {
-        let hwnd = HWND_MAIN;
-        if !hwnd.is_null() {
-            KillTimer(hwnd, 2);
-        }
-    }
-}
-
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmFlush() -> i32;
 }
 
 pub fn set_timer_precise() {

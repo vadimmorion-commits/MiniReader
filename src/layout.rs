@@ -68,6 +68,8 @@ pub struct LayoutParams {
 
 #[derive(Clone, Debug)]
 pub struct DocLayout {
+    /// Уникальный номер раскладки: меняется при каждой пересборке (ключ кэша полотна).
+    pub id: u64,
     pub lines: Vec<Line>,
     pub height: i32,
     pub params: LayoutParams,
@@ -305,7 +307,9 @@ pub fn layout_book(book: &Book, params: &LayoutParams, metrics: &dyn Metrics) ->
         }
     }
 
-    DocLayout { lines, height: doc_y, params: params.clone() }
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DocLayout { id, lines, height: doc_y, params: params.clone() }
 }
 
 #[allow(clippy::too_many_arguments)]
