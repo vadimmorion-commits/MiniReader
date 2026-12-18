@@ -280,6 +280,14 @@ impl Store {
             store.recover_books_from_disk();
             store.save();
         }
+        // Недокопированные временные файлы прерванного импорта (выдернутая флешка, закрытие окна).
+        if let Ok(rd) = fs::read_dir(store.dir.join("books")) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(".import-") {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
         // Догружаем обложки для книг, у которых их ещё нет на диске.
         store.ensure_covers();
         store
@@ -394,54 +402,51 @@ impl Store {
         })
     }
 
+    /// Синхронный импорт (тесты и вспомогательные вызовы); приложение использует `stage_import` в фоне.
     pub fn import_path(&mut self, path: &str) -> Result<String, String> {
-        let p = Path::new(path);
-        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-        let meta = fs::metadata(p).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
-        if meta.len() == 0 {
-            return Err(format!("«{}» — пустой файл", name));
-        }
-        if meta.len() > MAX_BOOK_BYTES {
-            return Err(format!("«{}» превышает лимит 80 МБ", name));
-        }
-        if self.has_duplicate(&name, meta.len()) {
-            return Err(format!("«{}» уже есть в библиотеке", name));
-        }
-        if let Some(fmt) = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
-            if is_paged_ext(&fmt) {
-                return self.import_paged_path(p, &name, &fmt, meta.len());
-            }
-        }
-        let bytes = fs::read(p).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
-        self.import_bytes(&name, &bytes, None, None)
+        let staged = stage_import(&self.dir, path, 0);
+        self.finish_import(staged)
     }
 
-    /// Импорт PDF/DjVu: файл копируется в библиотеку без чтения в память,
-    /// допускаются файлы до 512 МБ.
-    fn import_paged_path(&mut self, p: &Path, name: &str, fmt: &str, size: u64) -> Result<String, String> {
-        if size > MAX_PAGED_BYTES {
-            return Err(format!("«{}» превышает лимит 512 МБ", name));
+    /// Завершает импорт, подготовленный `stage_import` (быстрая часть: разбор, запись в библиотеку).
+    pub fn finish_import(&mut self, staged: Staged) -> Result<String, String> {
+        match staged {
+            Staged::Err(e) => Err(e),
+            Staged::Bytes { name, bytes } => {
+                if self.has_duplicate(&name, bytes.len() as u64) {
+                    return Err(format!("«{}» уже есть в библиотеке", name));
+                }
+                self.import_bytes(&name, &bytes, None, None)
+            }
+            Staged::Paged { name, fmt, size, tmp } => {
+                if self.has_duplicate(&name, size) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("«{}» уже есть в библиотеке", name));
+                }
+                let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone());
+                let mut id = format!("b{:x}{:x}", now_ms(), hash_str(&name) & 0xfffff);
+                while self.books.iter().any(|b| b.id == id) {
+                    id.push('x');
+                }
+                let rec = BookRecord {
+                    id: id.clone(),
+                    title: stem,
+                    author: String::new(),
+                    format: fmt,
+                    source_name: name,
+                    size,
+                    added_at: now_ms(),
+                };
+                if let Err(e) = fs::rename(&tmp, self.book_path(&rec)) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Не удалось сохранить книгу: {}", e));
+                }
+                self.ensure_paged_cover(&rec);
+                self.books.push(rec);
+                self.save();
+                Ok(id)
+            }
         }
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
-        let mut id = format!("b{:x}{:x}", now_ms(), hash_str(name) & 0xfffff);
-        while self.books.iter().any(|b| b.id == id) {
-            id.push('x');
-        }
-        let rec = BookRecord {
-            id: id.clone(),
-            title: stem,
-            author: String::new(),
-            format: fmt.to_string(),
-            source_name: name.to_string(),
-            size,
-            added_at: now_ms(),
-        };
-        fs::create_dir_all(self.dir.join("books")).map_err(|e| e.to_string())?;
-        fs::copy(p, self.book_path(&rec)).map_err(|e| format!("Не удалось сохранить книгу: {}", e))?;
-        self.ensure_paged_cover(&rec);
-        self.books.push(rec);
-        self.save();
-        Ok(id)
     }
 
     pub fn import_bytes(&mut self, name: &str, bytes: &[u8], fallback_title: Option<&str>, author: Option<&str>) -> Result<String, String> {
@@ -665,5 +670,51 @@ mod tests {
         assert_eq!(recovered.books.len(), 1);
         assert_eq!(recovered.books[0].id, "mybook");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Подготовленный к добавлению файл: тяжёлое чтение/копирование уже сделано (в фоновом потоке).
+pub enum Staged {
+    Bytes { name: String, bytes: Vec<u8> },
+    Paged { name: String, fmt: String, size: u64, tmp: PathBuf },
+    Err(String),
+}
+
+/// Читает (или копирует во временный файл) книгу с внешнего носителя. Не трогает библиотеку,
+/// поэтому безопасно вызывается из фонового потока; сбой носителя даёт `Staged::Err`.
+pub fn stage_import(dir: &Path, path: &str, seq: u64) -> Staged {
+    let p = Path::new(path);
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+    let meta = match fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) => return Staged::Err(format!("Не удалось прочитать файл «{}»: {}", name, e)),
+    };
+    if meta.len() == 0 {
+        return Staged::Err(format!("«{}» — пустой файл", name));
+    }
+    let fmt = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    if is_paged_ext(&fmt) {
+        if meta.len() > MAX_PAGED_BYTES {
+            return Staged::Err(format!("«{}» превышает лимит 512 МБ", name));
+        }
+        let books = dir.join("books");
+        if let Err(e) = fs::create_dir_all(&books) {
+            return Staged::Err(e.to_string());
+        }
+        let tmp = books.join(format!(".import-{}-{}.tmp", now_ms(), seq));
+        return match fs::copy(p, &tmp) {
+            Ok(_) => Staged::Paged { name, fmt, size: meta.len(), tmp },
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Staged::Err(format!("Не удалось скопировать «{}»: {}", name, e))
+            }
+        };
+    }
+    if meta.len() > MAX_BOOK_BYTES {
+        return Staged::Err(format!("«{}» превышает лимит 80 МБ", name));
+    }
+    match fs::read(p) {
+        Ok(bytes) => Staged::Bytes { name, bytes },
+        Err(e) => Staged::Err(format!("Не удалось прочитать файл «{}»: {}", name, e)),
     }
 }

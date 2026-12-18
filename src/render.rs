@@ -1548,6 +1548,15 @@ impl App {
         let ct = (self.confirm_t0.elapsed().as_secs_f32() / 0.18).min(1.0);
         p.scrim(0, 0, w, h, pal.overlay, (150.0 * (1.0 - (1.0 - ct).powi(3))) as u8);
         let (confirm_title, body, yes_label, destructive) = match conf {
+            Confirm::BookMissing(id, reason) => {
+                let title_text = self.store.book_record(id).map(display_title).unwrap_or_else(|| "Книга".to_string());
+                (
+                    "Книга недоступна",
+                    format!("«{}»: {}. Подключите носитель с книгой и нажмите «Обновить». Прогресс чтения сохранён.", title_text, reason),
+                    "Обновить",
+                    false,
+                )
+            }
             Confirm::DeleteBook(id) => {
                 let title_text = self
                     .store
@@ -1621,7 +1630,11 @@ impl App {
 
         let (cbg, cfg) = self.btn_fill(pal, cx + 22, by, bw, bh, false, true);
         p.round_rect(cx + 22, by, bw, bh, tok.radius_btn, cbg);
-        let no_lbl = if matches!(conf, Confirm::ExitApp) { "Остаться" } else { "Отмена" };
+        let no_lbl = match conf {
+            Confirm::ExitApp => "Остаться",
+            Confirm::BookMissing(..) => "В библиотеку",
+            _ => "Отмена",
+        };
         p.text_center(no_lbl, cx + 22, by, bw, bh, sans(15, true), cfg);
         self.hit(cx + 22, by, bw, bh, tok.radius_btn, Action::ConfirmNo);
 

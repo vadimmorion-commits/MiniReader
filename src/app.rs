@@ -41,6 +41,8 @@ pub enum Panel {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Confirm {
+    /// Файл книги недоступен (отключён носитель, файл удалён): (id книги, причина).
+    BookMissing(String, String),
     DeleteBook(String),
     CloseBook,
     InstallUpdate,
@@ -227,6 +229,11 @@ pub struct App {
     pub bg_cache: Option<(u64, Vec<Hit>)>,
     pub bg_gen: u64,
     pub bg_restored: bool,
+    /// Фоновый импорт книг: готовые к добавлению файлы и число ещё не обработанных.
+    import_done: std::sync::Arc<std::sync::Mutex<Vec<crate::store::Staged>>>,
+    pub importing: usize,
+    import_added: usize,
+    import_err: Option<String>,
 
     /// Найденное обновление (если есть).
     pub update: Option<crate::update::UpdateInfo>,
@@ -354,6 +361,10 @@ impl App {
             bg_cache: None,
             bg_gen: 0,
             bg_restored: false,
+            import_done: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            importing: 0,
+            import_added: 0,
+            import_err: None,
             update: None,
             update_banner_dismissed: false,
             update_manual: false,
@@ -783,7 +794,10 @@ impl App {
                 self.tick_anim();
             }
             // Фоновый рендер страницы готов: перерисовка выполняется в dispatch.
-            Event::Wake => self.poll_search(),
+            Event::Wake => {
+                self.poll_search();
+                self.poll_import();
+            }
             Event::UpdateFound(_) => {
                 self.update_checking = false;
                 if let Some(info) = crate::update::take_found() {
@@ -1069,6 +1083,7 @@ impl App {
     }
 
     fn pointer_up(&mut self, x: f32, y: f32) {
+        self.check_book_alive();
         let was_drag = self.dragging;
         let drag_ctx = self.drag_ctx;
         self.down = None;
@@ -1296,6 +1311,7 @@ impl App {
     }
 
     fn on_wheel(&mut self, notches: f64) {
+        self.check_book_alive();
         if self.confirm.is_some() {
             return;
         }
@@ -1319,6 +1335,7 @@ impl App {
     }
 
     fn on_key(&mut self, vk: u32) {
+        self.check_book_alive();
         const VK_BACK: u32 = 0x08;
         const VK_RETURN: u32 = 0x0D;
         const VK_ESCAPE: u32 = 0x1B;
@@ -1557,33 +1574,65 @@ impl App {
         }
     }
 
+    /// Добавление книг: чтение и копирование (флешка, сеть) идут в фоновом потоке, окно не замирает.
     fn import_paths(&mut self, paths: Vec<String>) {
-        let mut added = 0usize;
-        let mut last_err: Option<String> = None;
+        let mut ok_paths: Vec<String> = Vec::new();
         for path in paths {
             let p = Path::new(&path);
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.clone());
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+            let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
             if !matches!(ext.as_str(), "fb2" | "epub" | "txt" | "text" | "pdf" | "djvu" | "djv") {
-                last_err = Some(format!("«{}»: поддерживаются FB2, EPUB, TXT, PDF и DjVu", name));
+                self.import_err = Some(format!("«{}»: поддерживаются FB2, EPUB, TXT, PDF и DjVu", name));
                 continue;
             }
-            match self.store.import_path(&path) {
-                Ok(_) => added += 1,
-                Err(e) => last_err = Some(e),
+            ok_paths.push(path);
+        }
+        if ok_paths.is_empty() {
+            if let Some(e) = self.import_err.take() {
+                self.set_toast(&e);
+            }
+            return;
+        }
+        self.importing += ok_paths.len();
+        self.set_toast(&format!("Добавляю книги: {}…", self.importing));
+        let (dir, out) = (self.store.dir.clone(), self.import_done.clone());
+        std::thread::spawn(move || {
+            for (i, path) in ok_paths.iter().enumerate() {
+                let staged = crate::store::stage_import(&dir, path, i as u64);
+                if let Ok(mut g) = out.lock() {
+                    g.push(staged);
+                }
+                platform::post_wake();
+            }
+        });
+    }
+
+    /// Забирает книги, прочитанные в фоне (по Event::Wake), и заносит их в библиотеку.
+    fn poll_import(&mut self) {
+        let done: Vec<crate::store::Staged> = match self.import_done.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => return,
+        };
+        if done.is_empty() {
+            return;
+        }
+        for staged in done {
+            self.importing = self.importing.saturating_sub(1);
+            match self.store.finish_import(staged) {
+                Ok(_) => self.import_added += 1,
+                Err(e) => self.import_err = Some(e),
             }
         }
-        if added > 0 {
-            self.set_toast(&plural_books(added));
-        } else if let Some(e) = last_err {
-            self.set_toast(&e);
+        if self.importing == 0 {
+            let added = std::mem::take(&mut self.import_added);
+            if added > 0 {
+                self.import_err = None;
+                self.set_toast(&plural_books(added));
+            } else if let Some(e) = self.import_err.take() {
+                self.set_toast(&e);
+            }
+        } else {
+            self.set_toast(&format!("Добавляю книги: {}…", self.importing));
         }
     }
 
@@ -1621,6 +1670,29 @@ impl App {
         self.persist_progress();
     }
 
+    /// Файл книги недоступен: возвращаемся в библиотеку и показываем окно с кнопкой «Обновить».
+    fn show_book_missing(&mut self, id: &str, reason: String) {
+        if self.reader.is_some() {
+            self.back_to_library();
+        }
+        self.screen = Screen::Library;
+        self.panel = Panel::None;
+        self.confirm = Some(Confirm::BookMissing(id.to_string(), reason));
+    }
+
+    /// Для открытого PDF/DjVu: файл читается движком с диска по мере надобности. Если носитель
+    /// отключили — не ждём ошибок отрисовки, а сообщаем об этом сразу.
+    fn check_book_alive(&mut self) {
+        let Some(r) = &self.reader else { return };
+        if r.fixed.is_none() || self.confirm.is_some() {
+            return;
+        }
+        let Some(rec) = self.store.book_record(&r.book_id).cloned() else { return };
+        if !self.store.book_path(&rec).exists() {
+            self.show_book_missing(&rec.id, "файл не найден".to_string());
+        }
+    }
+
     pub fn open_book(&mut self, idx: usize) {
         self.anim = None;
         self.sel = None;
@@ -1631,8 +1703,8 @@ impl App {
         }
         let bytes = match self.store.read_book_bytes(&rec) {
             Ok(b) => b,
-            Err(e) => {
-                self.set_toast(&e);
+            Err(_) => {
+                self.show_book_missing(&rec.id, "файл не найден или недоступен".to_string());
                 return;
             }
         };
@@ -1675,6 +1747,10 @@ impl App {
     /// ошибка показывается тостом, читалка не открывается.
     fn open_paged_book(&mut self, rec: &crate::store::BookRecord) {
         let path = self.store.book_path(rec).to_string_lossy().into_owned();
+        if !Path::new(&path).exists() {
+            self.show_book_missing(&rec.id, "файл не найден".to_string());
+            return;
+        }
         let doc: Result<Box<dyn crate::fixed::PageDocument>, String> = if rec.format == "pdf" {
             crate::pdf::PdfiumDoc::open(&path).map(|d| Box::new(d) as Box<dyn crate::fixed::PageDocument>)
         } else {
@@ -1966,6 +2042,13 @@ impl App {
                 self.confirm = self.store.books.get(i).map(|b| Confirm::DeleteBook(b.id.clone()));
             }
             Action::ConfirmYes => match self.confirm.take() {
+                Some(Confirm::BookMissing(id, _)) => {
+                    // «Обновить»: пробуем открыть книгу снова (носитель подключён обратно).
+                    match self.store.books.iter().position(|b| b.id == id) {
+                        Some(idx) => self.open_book(idx),
+                        None => self.set_toast("Книга удалена из библиотеки"),
+                    }
+                }
                 Some(Confirm::DeleteBook(id)) => {
                     self.covers.remove(&id);
                     self.store.remove_book(&id);

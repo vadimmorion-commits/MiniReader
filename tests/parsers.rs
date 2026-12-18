@@ -519,3 +519,39 @@ fn format_detection_and_parse_book_dispatch() {
     assert_eq!(fb2.format, "fb2");
     assert_eq!(fb2.title, "Капитанская дочка");
 }
+
+#[test]
+fn staged_import_reads_in_background_and_finishes() {
+    use minireader::store::{stage_import, Staged, Store};
+    let base = std::env::temp_dir().join(format!("mr-stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let src = base.join("kd.fb2");
+    std::fs::write(&src, seed_book("kapitanskaya-dochka.fb2")).unwrap();
+    let fake_pdf = base.join("x.pdf");
+    std::fs::write(&fake_pdf, b"%PDF-1.4 fake").unwrap();
+
+    let mut store = Store::open(base.join("data"));
+    // Читаем «в фоне»: тот же код, что в рабочем потоке приложения.
+    let dir = store.dir.clone();
+    let (a, b, c) = {
+        let d2 = dir.clone();
+        let (p1, p2) = (src.to_string_lossy().to_string(), fake_pdf.to_string_lossy().to_string());
+        std::thread::spawn(move || (stage_import(&d2, &p1, 0), stage_import(&d2, &p2, 1), stage_import(&d2, "Z:\\нет\\такого.fb2", 2))).join().unwrap()
+    };
+    assert!(matches!(a, Staged::Bytes { .. }));
+    assert!(matches!(b, Staged::Paged { .. }));
+    assert!(matches!(c, Staged::Err(_)), "недоступный файл — ошибка, а не зависание");
+    let n0 = store.books.len();
+    assert!(store.finish_import(a).is_ok());
+    assert!(store.finish_import(b).is_ok());
+    assert!(store.finish_import(c).is_err());
+    assert_eq!(store.books.len(), n0 + 2);
+    // Временных файлов не осталось.
+    let left: Vec<_> = std::fs::read_dir(dir.join("books")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".import-")).collect();
+    assert!(left.is_empty());
+    // Повторное добавление того же файла — «уже есть».
+    let again = stage_import(&dir, &src.to_string_lossy(), 3);
+    assert!(store.finish_import(again).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+}
