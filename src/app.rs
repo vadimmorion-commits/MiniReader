@@ -568,7 +568,12 @@ impl App {
                 let n = f.page_count().max(1);
                 let cur = f.current_page_at(r.scroll, self.win_w as f32);
                 let percent = ((cur + 1) as f64 * 100.0 / n as f64).round().min(100.0) as i64;
-                let anchor = Anchor { chapter: cur, block: 0, offset: 0 };
+                // offset — положение внутри страницы в тысячных долях её высоты.
+                let w = self.win_w as f32;
+                let top = f.page_top(cur, w);
+                let ph = f.page_display_size(cur, w).1.max(1.0);
+                let frac = (((r.scroll as f32 - top) / ph).clamp(0.0, 0.999) * 1000.0) as usize;
+                let anchor = Anchor { chapter: cur, block: 0, offset: frac };
                 return (r.book_id.clone(), anchor, percent, cur as i64 + 1, n as i64);
             }
             let info = paging::page_info(r.scroll, r.layout.height as f64, ch as f64, overlap);
@@ -1388,8 +1393,10 @@ impl App {
         let s = &self.store.settings;
         let mut fixed = FixedPageReader::new(doc, s.pdf_zoom as f32, s.pdf_color_mode, s.pdf_auto_crop);
         let mut start_scroll = 0.0;
+        let mut saved_frac = 0usize;
         if let Some(p) = self.store.progress_of(&rec.id) {
             start_scroll = fixed.scroll_to_page(p.anchor.chapter, self.win_w as f32);
+            saved_frac = p.anchor.offset.min(999);
         }
 
         let book = Book {
@@ -1408,6 +1415,9 @@ impl App {
             scroll: start_scroll,
             fixed: Some(fixed),
         });
+        // Запоминаем, что читали именно эту книгу: при следующем запуске откроется она (как и для текстовых).
+        self.store.set_last_book(Some(&rec.id));
+        self.need_save = true;
         self.screen = Screen::Reader;
         self.panel = Panel::None;
         self.sheet_scroll = 0.0;
@@ -1420,6 +1430,17 @@ impl App {
         self.active_footnote = None;
         self.scrub_rect = None;
         self.apply_pdf_zoom();
+        // Возвращаемся не просто на страницу, а на то место внутри неё, где закончили читать.
+        if saved_frac > 0 {
+            let w = self.win_w as f32;
+            if let Some(r) = self.reader.as_mut() {
+                if let Some(f) = r.fixed.as_ref() {
+                    let page = f.page;
+                    let ph = f.page_display_size(page, w).1;
+                    r.scroll = (f.page_top(page, w) + ph * saved_frac as f32 / 1000.0) as f64;
+                }
+            }
+        }
         self.clamp_scroll();
         self.persist_progress();
     }
