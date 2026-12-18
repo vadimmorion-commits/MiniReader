@@ -1,6 +1,6 @@
 [package]
 name = "minireader"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 description = "Компактная нативная читалка книг для сенсорного планшета (Rust + Win32 GDI)"
 publish = false

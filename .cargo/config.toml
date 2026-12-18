@@ -6,3 +6,8 @@ directory = "vendor"
 
 [net]
 offline = true
+
+# Статическая C-библиотека: программа не требует установленного «Visual C++ Redistributable»
+# (vcruntime140.dll) и работает на чистой Windows.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
