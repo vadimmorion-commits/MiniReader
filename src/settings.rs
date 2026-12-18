@@ -141,6 +141,8 @@ pub struct Settings {
     pub pdf_spread: bool,
     /// Выделение и копирование текста (по умолчанию выключено, чтобы не мешать прокрутке).
     pub select_text: bool,
+    /// Листание страниц без анимации (текст не «плывёт» и не двоится на экране).
+    pub instant_turn: bool,
 }
 
 impl Default for Settings {
@@ -181,6 +183,7 @@ impl Default for Settings {
             pdf_fit_page: false,
             pdf_spread: false,
             select_text: false,
+            instant_turn: false,
         }
     }
 }
@@ -279,6 +282,7 @@ impl Settings {
             pdf_color_mode: clamp_num(raw.get("pdfColorMode").and_then(|v| v.as_f64()), (0.0, 2.0), d.pdf_color_mode as f64).round() as u8,
             pdf_zoom: round2(clamp_num(raw.get("pdfZoom").and_then(|v| v.as_f64()), (0.5, 4.0), d.pdf_zoom)),
             pdf_auto_crop: raw.get("pdfAutoCrop").and_then(|v| v.as_bool()).unwrap_or(d.pdf_auto_crop),
+            instant_turn: raw.get("instantTurn").and_then(|v| v.as_bool()).unwrap_or(d.instant_turn),
             select_text: raw.get("selectText").and_then(|v| v.as_bool()).unwrap_or(d.select_text),
             pdf_spread: raw.get("pdfSpread").and_then(|v| v.as_bool()).unwrap_or(d.pdf_spread),
             pdf_fit_page: raw.get("pdfZoomMode").and_then(|v| v.as_str()).map_or(d.pdf_fit_page, |m| m == "fit_page"),
@@ -322,6 +326,7 @@ impl Settings {
             ("pdfAutoCrop".into(), Json::Bool(self.pdf_auto_crop)),
             ("pdfSpread".into(), Json::Bool(self.pdf_spread)),
             ("selectText".into(), Json::Bool(self.select_text)),
+            ("instantTurn".into(), Json::Bool(self.instant_turn)),
             ("pdfZoomMode".into(), s(if self.pdf_fit_page { "fit_page" } else { "fit_width" })),
         ])
     }

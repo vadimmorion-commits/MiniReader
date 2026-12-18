@@ -903,7 +903,18 @@ impl App {
         let seg_h = if tok.mouse { 32 } else { 40 };
         let seg_btn_w = if tok.narrow { 52 } else { 74 };
         let seg_total_w = seg_btn_w * 3 + 8;
-        let seg_x = bx - seg_total_w - 10;
+        // Справа налево: «Добавить», полноэкранный режим, «Продолжить» (если есть последняя книга).
+        let fs_w = btn_h;
+        let fs_x = bx - 10 - fs_w;
+        let last_idx = self
+            .store
+            .last_book
+            .as_ref()
+            .and_then(|id| self.store.books.iter().position(|b| &b.id == id));
+        let cont_w = if tok.narrow { 92 } else { 150 };
+        let cont_x = fs_x - 10 - cont_w;
+        let left_btn_x = if last_idx.is_some() { cont_x } else { fs_x };
+        let seg_x = left_btn_x - seg_total_w - 10;
         let seg_y = (header_h - seg_h) / 2;
         let show_seg = seg_x > left_x + 150;
         if show_seg {
@@ -936,7 +947,7 @@ impl App {
                 self.hit(sx, seg_y, seg_btn_w, seg_h, tok.radius_btn, Action::SetLibraryView(vi));
             }
         }
-        let right_edge = if show_seg { seg_x - 12 } else { bx - 16 };
+        let right_edge = if show_seg { seg_x - 12 } else { left_btn_x - 12 };
         let title_w = (right_edge - left_x).max(120);
         p.text_box(
             "MiniReader",
@@ -964,6 +975,34 @@ impl App {
             pal.muted,
             DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
         );
+
+        // Полноэкранный режим: выйти из него можно и на экране библиотеки.
+        {
+            let (fbg, ffg) = if self.fullscreen {
+                (pal.accent, pal.on_accent)
+            } else {
+                self.btn_fill(pal, fs_x, by, fs_w, btn_h, false, true)
+            };
+            p.round_rect(fs_x, by, fs_w, btn_h, tok.radius_btn, fbg);
+            draw_icon(p, Icon::Fullscreen, fs_x + (fs_w - tok.icon_sm) / 2, by + (btn_h - tok.icon_sm) / 2, tok.icon_sm, ffg);
+            self.hit(fs_x, by, fs_w, btn_h, tok.radius_btn, Action::ToggleFullscreen);
+        }
+        // «Продолжить» — вернуться к последней открытой книге.
+        if let Some(i) = last_idx {
+            let (cbg, cfg) = self.btn_fill(pal, cont_x, by, cont_w, btn_h, false, true);
+            p.round_rect(cont_x, by, cont_w, btn_h, tok.radius_btn, cbg);
+            p.text_box(
+                if tok.narrow { "К книге" } else { "Продолжить" },
+                cont_x + 8,
+                by,
+                cont_w - 16,
+                btn_h,
+                sans(14, true),
+                cfg,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS,
+            );
+            self.hit(cont_x, by, cont_w, btn_h, tok.radius_btn, Action::OpenBook(i));
+        }
 
         // Кнопка «Добавить книгу»
         let (bg, fg) = self.btn_fill(pal, bx, by, btn_w, btn_h, true, true);
@@ -2617,7 +2656,7 @@ impl App {
             all_fonts.push((format!("custom:{}", cf), cf.clone()));
         }
 
-        let rows: [(&str, u8); 32] = [
+        let rows: [(&str, u8); 33] = [
             ("Шрифт", 0),
             ("Размер шрифта", 1),
             ("Межстрочный интервал", 2),
@@ -2647,6 +2686,7 @@ impl App {
             ("Режим ввода", 14),
             ("Автообновление", 15),
             ("Обновления", 16),
+            ("Листание страниц", 32),
             ("Выделение и копирование текста", 31),
             ("О программе", 30),
             ("Закрыть книгу", 13),
@@ -2931,6 +2971,10 @@ impl App {
                                 let short = if cwid < 110 && *iid == "mouse" { "Мышь" } else { *ilabel };
                                 self.chip(p, pal, tok, ix, cy, cwid, ctrl_h, short, sel, true, visible, Action::SetInput(ii));
                             }
+                        }
+                        32 => {
+                            let lbl = if s.instant_turn { "Мгновенно" } else { "Плавно" };
+                            self.chip(p, pal, tok, x1, cy, 140.min(cw), ctrl_h, lbl, s.instant_turn, true, visible, Action::ToggleInstantTurn);
                         }
                         31 => {
                             let lbl = if s.select_text { "Вкл" } else { "Выкл" };

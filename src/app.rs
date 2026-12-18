@@ -113,6 +113,7 @@ pub enum Action {
     TogglePdfFitPage,
     ToggleBarBottom,
     ToggleSelectText,
+    ToggleInstantTurn,
     CopySelection,
     ClearSelection,
     CopyShareLink,
@@ -219,6 +220,8 @@ pub struct App {
     pub pressed: Option<(f32, f32)>,
     /// Автопереключение в режим мыши при реальном движении мыши на сенсорном устройстве.
     pub auto_mouse_active: bool,
+    /// Когда в последний раз было касание пальцем: «мышиные» события сразу после него — эхо касания.
+    last_touch_at: Option<Instant>,
 
     /// Найденное обновление (если есть).
     pub update: Option<crate::update::UpdateInfo>,
@@ -342,6 +345,7 @@ impl App {
             pointer: None,
             pressed: None,
             auto_mouse_active: false,
+            last_touch_at: None,
             update: None,
             update_banner_dismissed: false,
             update_manual: false,
@@ -366,6 +370,11 @@ impl App {
     }
 
     /// Режим ввода: мышь/клавиатура vs сенсор (с опциональным автопереключением по движению мыши).
+    /// Недавнее касание: вызванные им «мышиные» сообщения не должны переключать режим интерфейса.
+    fn touch_echo(&self) -> bool {
+        self.last_touch_at.map_or(false, |t| t.elapsed().as_millis() < 2500)
+    }
+
     pub fn mouse_mode(&self) -> bool {
         match self.store.settings.input.as_str() {
             "touch" => false,
@@ -695,9 +704,12 @@ impl App {
             Event::PointerDown(x, y, from_touch) => {
                 if self.store.settings.input == "auto" {
                     let prev_mouse = self.mouse_mode();
-                    self.auto_mouse_active = !from_touch && !platform::has_touch();
                     if from_touch {
+                        self.last_touch_at = Some(Instant::now());
                         self.auto_mouse_active = false;
+                    } else if !self.touch_echo() {
+                        // Настоящая мышь (в том числе на устройстве с сенсорным экраном).
+                        self.auto_mouse_active = true;
                     }
                     if prev_mouse != self.mouse_mode() && self.reader.is_some() {
                         self.need_relayout = true;
@@ -711,13 +723,16 @@ impl App {
                 self.pointer_down(lx, ly);
             }
             Event::PointerMove(x, y) => {
+                if self.down_touch {
+                    self.last_touch_at = Some(Instant::now());
+                }
                 let lx = x / self.scale;
                 let ly = y / self.scale;
                 self.pointer = Some((lx, ly));
                 self.pointer_move(lx, ly);
             }
             Event::Hover(x, y, from_touch) => {
-                if self.store.settings.input == "auto" && !from_touch && !self.auto_mouse_active {
+                if self.store.settings.input == "auto" && !from_touch && !self.auto_mouse_active && !self.touch_echo() && self.down.is_none() {
                     let prev_mouse = self.mouse_mode();
                     self.auto_mouse_active = true;
                     if prev_mouse != self.mouse_mode() && self.reader.is_some() {
@@ -730,6 +745,9 @@ impl App {
                 self.update_hover_cursor();
             }
             Event::PointerUp(x, y) => {
+                if self.down_touch {
+                    self.last_touch_at = Some(Instant::now());
+                }
                 self.pressed = None;
                 self.pointer_up(x / self.scale, y / self.scale);
                 self.update_hover_cursor();
@@ -1190,8 +1208,22 @@ impl App {
     }
 
     /// Нужны ли кадры по вертикальной синхронизации (идёт анимация прокрутки).
+    /// Куда доехать, когда движение закончилось на середине строки (иначе верхняя строка обрезана).
+    fn settle_target(&self) -> Option<f64> {
+        if self.anim.is_some() || self.dragging || self.down.is_some() || self.screen != Screen::Reader {
+            return None;
+        }
+        let r = self.reader.as_ref()?;
+        if r.fixed.is_some() {
+            return None;
+        }
+        let t = r.layout.snap_scroll_to_line(r.scroll);
+        ((r.scroll - t) > 0.5).then_some(t)
+    }
+
     pub fn wants_frame(&self) -> bool {
-        self.anim.is_some()
+        self.settle_target().is_some()
+            || self.anim.is_some()
             || self.longpress.is_some()
             || (self.confirm.is_some() && self.confirm_seen && self.confirm_t0.elapsed().as_millis() < 200)
             || (self.panel != Panel::None && self.sheet_seen == self.panel && self.sheet_t0.elapsed().as_millis() < 240)
@@ -1206,6 +1238,9 @@ impl App {
     /// после жеста пальцем — инерция с затуханием.
     fn tick_anim(&mut self) {
         self.check_longpress();
+        if let Some(t) = self.settle_target() {
+            self.anim_start(AnimKind::Reader, t, 110);
+        }
         let Some(a) = self.anim else { return };
         let now = Instant::now();
         let dt_ms = now.duration_since(a.start).as_secs_f64() * 1000.0;
@@ -1313,6 +1348,12 @@ impl App {
         const VK_F11: u32 = 0x7A;
 
         if vk == VK_F11 {
+            self.do_action(Action::ToggleFullscreen);
+            return;
+        }
+
+        // Esc в библиотеке выходит из полноэкранного режима.
+        if vk == VK_ESCAPE && self.fullscreen && self.screen == Screen::Library && self.confirm.is_none() && !self.lib_search_focused {
             self.do_action(Action::ToggleFullscreen);
             return;
         }
@@ -1472,6 +1513,19 @@ impl App {
         }
     }
 
+    /// Перелистывание к позиции: плавно или мгновенно (настройка «Листание»).
+    fn turn_to(&mut self, target: f64) {
+        if self.store.settings.instant_turn {
+            self.anim = None;
+            let t = self.anim_clamp(AnimKind::Reader, target);
+            self.anim_apply(AnimKind::Reader, t);
+            self.clamp_scroll();
+            self.persist_progress();
+        } else {
+            self.anim_start(AnimKind::Reader, target, 280);
+        }
+    }
+
     fn turn(&mut self, dir: i32) {
         // PDF/DjVu: перелистывание на одну страницу документа — плавный скролл к странице.
         if let Some(r) = &self.reader {
@@ -1481,7 +1535,7 @@ impl App {
                 let next = (cur as i64 + dir as i64).clamp(0, f.page_count() as i64 - 1) as usize;
                 if next != cur {
                     let target = f.page_top(next, w) as f64;
-                    self.anim_start(AnimKind::Reader, target, 280);
+                    self.turn_to(target);
                 }
                 return;
             }
@@ -1503,7 +1557,7 @@ impl App {
         };
         if (next - r.scroll).abs() > 0.1 {
             let target = r.layout.snap_scroll_to_line(next);
-            self.anim_start(AnimKind::Reader, target, 280);
+            self.turn_to(target);
         }
     }
 
@@ -1970,6 +2024,10 @@ impl App {
                         self.set_toast("Для этого документа (DjVu) выделение пока недоступно");
                     }
                 }
+            }
+            Action::ToggleInstantTurn => {
+                self.store.settings.instant_turn = !self.store.settings.instant_turn;
+                self.need_save = true;
             }
             Action::CopyShareLink => {
                 if platform::set_clipboard_text(crate::about::SHARE_URL) {

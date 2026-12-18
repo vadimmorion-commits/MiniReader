@@ -24,17 +24,6 @@ pub fn is_paged_ext(ext: &str) -> bool {
 }
 pub const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
-const SEED: [(&str, &[u8], &str, &str); 3] = [
-    (
-        "kapitanskaya-dochka.fb2",
-        include_bytes!("../seed/books/kapitanskaya-dochka.fb2"),
-        "Капитанская дочка",
-        "Александр Сергеевич Пушкин",
-    ),
-    ("shinel.epub", include_bytes!("../seed/books/shinel.epub"), "Шинель", "Николай Васильевич Гоголь"),
-    ("mumu.txt", include_bytes!("../seed/books/mumu.txt"), "Муму", "Иван Сергеевич Тургенев"),
-];
-
 #[derive(Clone, Debug)]
 pub struct BookRecord {
     pub id: String,
@@ -285,14 +274,10 @@ impl Store {
             }
         }
 
-        // Первый запуск (файла не было и книг на диске нет): импортируем встроенные демо-книги.
+        // Первый запуск: библиотека пустая (встроенных демо-книг нет), но книги, оставшиеся
+        // на диске от прежней установки, подхватываются.
         if !file_existed && parsed.is_none() && store.books.is_empty() {
-            let disk_books = store.recover_books_from_disk();
-            if disk_books == 0 {
-                for (name, bytes, title, author) in SEED {
-                    let _ = store.import_bytes(name, bytes, Some(title), Some(author));
-                }
-            }
+            store.recover_books_from_disk();
             store.save();
         }
         // Догружаем обложки для книг, у которых их ещё нет на диске.
