@@ -1,3 +1,4 @@
+pub mod about;
 pub mod app;
 pub mod autofmt;
 pub mod encoding;
@@ -15,6 +16,7 @@ pub mod djvu;
 pub mod pdf;
 pub mod platform;
 pub mod render;
+pub mod selection;
 pub mod settings;
 pub mod store;
 pub mod update;

@@ -391,7 +391,7 @@ unsafe fn walk_outline(
                 if let Ok(n) = rest.trim().parse::<usize>() {
                     if n >= 1 {
                         let title = last_title.take().unwrap_or_else(|| format!("Страница {}", n));
-                        out.push(PageOutlineItem { title, page: n - 1 });
+                        out.push(PageOutlineItem { title, page: n - 1, level: 0 });
                     }
                 }
             } else if !s.trim().is_empty() {

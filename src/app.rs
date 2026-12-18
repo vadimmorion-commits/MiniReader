@@ -35,6 +35,8 @@ pub enum Panel {
     Toc,
     Bookmarks,
     Settings,
+    /// «О программе»: версия, что нового, краткая инструкция.
+    About,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +112,11 @@ pub enum Action {
     TogglePdfAutoCrop,
     TogglePdfFitPage,
     ToggleBarBottom,
+    ToggleSelectText,
+    CopySelection,
+    ClearSelection,
     TogglePdfSpread,
+    OpenAbout,
 }
 
 pub struct Hit {
@@ -135,6 +141,8 @@ pub enum ScrollCtx {
     Sheet,
     Reader,
     Scrub,
+    /// Жест выделяет текст (включено в настройках).
+    Select,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +228,15 @@ pub struct App {
 
     down: Option<(f32, f32)>,
     drag_ctx: ScrollCtx,
+    /// Текущее выделение текста и вспомогательное состояние жеста.
+    pub sel: Option<crate::selection::Selection>,
+    pub sel_dragging: bool,
+    sel_anchor: Option<crate::selection::SelPos>,
+    down_touch: bool,
+    longpress: Option<(Instant, f32, f32)>,
+    /// Прямоугольник плашки «Копировать» (чтобы нажатие по ней не сбрасывало выделение).
+    pub sel_pill: Option<(i32, i32, i32, i32)>,
+    pub sel_cache: HashMap<(usize, usize, usize), Vec<[f32; 4]>>,
     drag_start_scroll: f64,
     pub(crate) dragging: bool,
 
@@ -331,6 +348,13 @@ impl App {
             update_installing: false,
             down: None,
             drag_ctx: ScrollCtx::None,
+            sel: None,
+            sel_dragging: false,
+            sel_anchor: None,
+            down_touch: false,
+            longpress: None,
+            sel_pill: None,
+            sel_cache: HashMap::new(),
             drag_start_scroll: 0.0,
             dragging: false,
             anim: None,
@@ -431,6 +455,12 @@ impl App {
         if self.store.settings.updates {
             self.spawn_update_check(false);
         }
+        // После установки новой версии (и при первом запуске) один раз показываем «Что нового».
+        let show_about = self.store.settings.last_seen_version != crate::update::current_version();
+        if show_about {
+            self.store.settings.last_seen_version = crate::update::current_version().to_string();
+            self.store.save();
+        }
         if let Some(id) = self.store.last_book.clone() {
             if self.store.is_active(&id) {
                 if let Some(idx) = self.store.books.iter().position(|b| b.id == id) {
@@ -440,6 +470,10 @@ impl App {
                 self.store.set_last_book(None);
                 self.store.save();
             }
+        }
+        if show_about {
+            self.panel = Panel::About;
+            self.sheet_scroll = 0.0;
         }
     }
 
@@ -537,6 +571,11 @@ impl App {
         platform::set_measure_letter_spacing(self.store.settings.letter_spacing.round() as i32);
         let params = self.layout_params();
         if let Some(r) = &mut self.reader {
+            if r.fixed.is_none() && r.layout.params == params {
+                // Раскладка не изменилась — выделение остаётся.
+            } else {
+                self.sel = None;
+            }
             if r.fixed.is_some() {
                 // Постраничные документы не переформатируются: при смене размера окна
                 // пересчитываем только масштаб «Страница целиком».
@@ -667,6 +706,7 @@ impl App {
                 let ly = y / self.scale;
                 self.pointer = if from_touch { None } else { Some((lx, ly)) };
                 self.pressed = Some((lx, ly));
+                self.down_touch = from_touch;
                 self.pointer_down(lx, ly);
             }
             Event::PointerMove(x, y) => {
@@ -722,7 +762,10 @@ impl App {
                     self.set_toast(&format!("Доступно обновление {}", info.version));
                     self.update = Some(info);
                 } else if self.update_manual {
-                    self.set_toast("У вас последняя версия");
+                    match crate::update::take_error() {
+                        Some(e) => self.set_toast(&format!("Не удалось проверить обновления: {e}")),
+                        None => self.set_toast(&format!("Установлена последняя версия ({})", crate::update::current_version())),
+                    }
                 }
                 self.update_manual = false;
             }
@@ -747,6 +790,152 @@ impl App {
         }
     }
 
+    /// Выделение разрешено настройками и возможно на этом экране.
+    fn selection_ready(&self) -> bool {
+        self.store.settings.select_text
+            && self.screen == Screen::Reader
+            && self.panel == Panel::None
+            && self.confirm.is_none()
+            && self.reader.is_some()
+    }
+
+    /// Позиция в тексте под точкой экрана (логические px).
+    pub fn text_pos_at(&self, x: f32, y: f32) -> Option<crate::selection::SelPos> {
+        use crate::selection::{reflow_hit, SelPos};
+        let r = self.reader.as_ref()?;
+        let (ctop, _, _) = self.reader_content_rect();
+        if let Some(f) = &r.fixed {
+            if !f.doc.supports_selection() {
+                return None;
+            }
+            let (ix, iy) = (x.round() as i32, y.round() as i32);
+            for (page, (rx, ry, rw, rh), fl, fr) in &f.view_rects {
+                if ix >= *rx && ix < rx + rw && iy >= *ry && iy < ry + rh && *rw > 0 && *rh > 0 {
+                    let fx = fl + (x - *rx as f32) / *rw as f32 * (fr - fl);
+                    let fy = (y - *ry as f32) / *rh as f32;
+                    return f.doc.char_at(*page, fx, fy).map(|ch| SelPos { unit: *page, word: 0, ch });
+                }
+            }
+            return None;
+        }
+        let col_x = (self.win_w - r.layout.params.width) / 2;
+        let doc_y = r.scroll + (y - ctop as f32) as f64;
+        let family = r.layout.params.family;
+        let measure = move |w: &crate::layout::Word, s: &str| {
+            platform::measure_text(platform::font_key_for(family, w.px, w.style.bold, w.style.italic), s)
+        };
+        reflow_hit(&r.layout, x.round() as i32 - col_x, doc_y, &measure)
+    }
+
+    /// Текст текущего выделения.
+    pub fn selection_text(&self) -> Option<String> {
+        let sel = self.sel?;
+        if sel.is_empty() {
+            return None;
+        }
+        let r = self.reader.as_ref()?;
+        let (s, e) = sel.ordered();
+        let text = if let Some(f) = &r.fixed {
+            let mut parts = Vec::new();
+            for page in s.unit..=e.unit.min(f.page_count().saturating_sub(1)) {
+                let start = if page == s.unit { s.ch } else { 0 };
+                let end = if page == e.unit { Some(e.ch + 1) } else { None };
+                if let Some(t) = f.doc.text_range(page, start, end) {
+                    if !t.trim().is_empty() {
+                        parts.push(t.trim_end().to_string());
+                    }
+                }
+            }
+            parts.join("\n")
+        } else {
+            crate::selection::reflow_text(&r.layout, s, e)
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    fn copy_selection(&mut self) {
+        match self.selection_text() {
+            Some(t) => {
+                let n = t.chars().count();
+                if platform::set_clipboard_text(&t) {
+                    self.set_toast(&format!("Скопировано: {n} симв."));
+                    self.sel = None;
+                } else {
+                    self.set_toast("Не удалось записать в буфер обмена");
+                }
+            }
+            None => self.set_toast("Нечего копировать"),
+        }
+    }
+
+    /// Выделение жестом: якорь — место нажатия, фокус — текущая позиция; у краёв экрана — автопрокрутка.
+    fn update_selection(&mut self, x: f32, y: f32) {
+        let (ctop, cbottom, _) = self.reader_content_rect();
+        let edge = 28.0;
+        let step = if y < ctop as f32 + edge { -14.0 } else if y > cbottom as f32 - edge { 14.0 } else { 0.0 };
+        if step != 0.0 {
+            if let Some(r) = &mut self.reader {
+                r.scroll += step;
+            }
+            self.clamp_scroll();
+        }
+        let Some(pos) = self.text_pos_at(x, y) else { return };
+        let anchor = *self.sel_anchor.get_or_insert(pos);
+        self.sel = Some(crate::selection::Selection { anchor, focus: pos });
+        self.sel_dragging = true;
+    }
+
+    /// Долгое нажатие пальцем: выделяет слово под пальцем, дальше выделение можно тянуть.
+    fn check_longpress(&mut self) {
+        let Some((t0, x, y)) = self.longpress else { return };
+        if self.dragging || self.down.is_none() {
+            self.longpress = None;
+            return;
+        }
+        if t0.elapsed().as_millis() < 450 {
+            return;
+        }
+        self.longpress = None;
+        let Some(pos) = self.text_pos_at(x, y) else {
+            if self.reader.as_ref().and_then(|r| r.fixed.as_ref()).map_or(false, |f| !f.doc.supports_selection()) {
+                self.set_toast("Для этого документа (DjVu) выделение пока недоступно");
+            }
+            return;
+        };
+        let (a, b) = self.word_bounds(pos);
+        self.sel_anchor = Some(a);
+        self.sel = Some(crate::selection::Selection { anchor: a, focus: b });
+        self.drag_ctx = ScrollCtx::Select;
+        self.anim = None;
+    }
+
+    /// Границы слова вокруг позиции (для выделения долгим нажатием).
+    fn word_bounds(&self, pos: crate::selection::SelPos) -> (crate::selection::SelPos, crate::selection::SelPos) {
+        use crate::selection::SelPos;
+        let Some(r) = self.reader.as_ref() else { return (pos, pos) };
+        if let Some(f) = &r.fixed {
+            // Текст страницы: ищем границы буквенно-цифровой последовательности вокруг символа.
+            if let Some(t) = f.doc.text_range(pos.unit, 0, None) {
+                let chars: Vec<char> = t.chars().collect();
+                let i = pos.ch.min(chars.len().saturating_sub(1));
+                if chars.get(i).map_or(false, |c| c.is_alphanumeric()) {
+                    let (mut a, mut b) = (i, i);
+                    while a > 0 && chars[a - 1].is_alphanumeric() {
+                        a -= 1;
+                    }
+                    while b + 1 < chars.len() && chars[b + 1].is_alphanumeric() {
+                        b += 1;
+                    }
+                    return (SelPos { ch: a, ..pos }, SelPos { ch: b, ..pos });
+                }
+            }
+            return (pos, pos);
+        }
+        let Some(w) = r.layout.lines.get(pos.unit).and_then(|l| l.words.get(pos.word)) else { return (pos, pos) };
+        let n = w.text.chars().count();
+        (SelPos { ch: 0, ..pos }, SelPos { ch: n, ..pos })
+    }
+
     fn pointer_down(&mut self, x: f32, y: f32) {
         self.down = Some((x, y));
         self.dragging = false;
@@ -755,6 +944,24 @@ impl App {
         }
         self.drag_samples.clear();
         self.drag_samples.push((Instant::now(), y));
+        self.longpress = None;
+        // Выделение текста (если включено): нажатие в области чтения, кроме плашки «Копировать».
+        let sel_ok = self.selection_ready() && {
+            let (ctop, cbottom, _) = self.reader_content_rect();
+            let iy = y.round() as i32;
+            let on_pill = self.sel_pill.map_or(false, |(px, py, pw, ph)| {
+                let ix = x.round() as i32;
+                ix >= px && ix < px + pw && iy >= py && iy < py + ph
+            });
+            if !on_pill && iy >= ctop && iy < cbottom {
+                self.sel = None;
+                self.sel_anchor = None;
+                self.sel_dragging = false;
+                true
+            } else {
+                false
+            }
+        };
         if self.confirm.is_some() {
             self.drag_ctx = ScrollCtx::None;
         } else if self.screen == Screen::Library {
@@ -766,6 +973,10 @@ impl App {
         } else if self.hit_scrub(x, y) {
             self.drag_ctx = ScrollCtx::Scrub;
             self.scrub_to_x(x);
+        } else if sel_ok && !self.down_touch {
+            // Мышь: протаскивание выделяет текст (колесо по-прежнему прокручивает).
+            self.drag_ctx = ScrollCtx::Select;
+            self.sel_anchor = self.text_pos_at(x, y);
         } else if self.store.settings.touch_scroll {
             let (ctop, cbottom, _) = self.reader_content_rect();
             let iy = y.round() as i32;
@@ -782,6 +993,10 @@ impl App {
         } else {
             self.drag_ctx = ScrollCtx::None;
         }
+        // Палец: долгое нажатие начинает выделение, обычное протаскивание — прокрутка.
+        if sel_ok && self.down_touch {
+            self.longpress = Some((Instant::now(), x, y));
+        }
     }
 
     fn pointer_move(&mut self, x: f32, y: f32) {
@@ -790,6 +1005,9 @@ impl App {
         if dist > 8.0 {
             self.dragging = true;
             self.pressed = None;
+            if !matches!(self.drag_ctx, ScrollCtx::Select) {
+                self.longpress = None; // это прокрутка, а не долгое нажатие
+            }
         }
         if self.dragging {
             let now = Instant::now();
@@ -815,6 +1033,7 @@ impl App {
                 ScrollCtx::Scrub => {
                     self.scrub_to_x(x);
                 }
+                ScrollCtx::Select => self.update_selection(x, y),
                 ScrollCtx::None => {}
             }
         }
@@ -826,6 +1045,17 @@ impl App {
         self.down = None;
         self.dragging = false;
         self.drag_ctx = ScrollCtx::None;
+        self.longpress = None;
+        if matches!(drag_ctx, ScrollCtx::Select) {
+            self.sel_dragging = false;
+            if self.sel.map_or(false, |s| s.is_empty()) {
+                self.sel = None;
+            }
+            // Выделение состоялось — это не касание, листать не нужно.
+            if self.sel.is_some() {
+                return;
+            }
+        }
         if was_drag || matches!(drag_ctx, ScrollCtx::Scrub) {
             // Инерция: скорость по последним ~100 мс жеста, если палец не остановился перед отпусканием.
             let kind = match drag_ctx {
@@ -961,6 +1191,7 @@ impl App {
     /// Нужны ли кадры по вертикальной синхронизации (идёт анимация прокрутки).
     pub fn wants_frame(&self) -> bool {
         self.anim.is_some()
+            || self.longpress.is_some()
             || (self.confirm.is_some() && self.confirm_seen && self.confirm_t0.elapsed().as_millis() < 200)
             || (self.panel != Panel::None && self.sheet_seen == self.panel && self.sheet_t0.elapsed().as_millis() < 240)
     }
@@ -973,6 +1204,7 @@ impl App {
     /// Кадр анимации: колесо — экспонента к цели, перелистывание/прыжки — ease-out по времени,
     /// после жеста пальцем — инерция с затуханием.
     fn tick_anim(&mut self) {
+        self.check_longpress();
         let Some(a) = self.anim else { return };
         let now = Instant::now();
         let dt_ms = now.duration_since(a.start).as_secs_f64() * 1000.0;
@@ -1082,6 +1314,19 @@ impl App {
         if vk == VK_F11 {
             self.do_action(Action::ToggleFullscreen);
             return;
+        }
+
+        // Выделение текста: Ctrl+C копирует, Esc снимает выделение.
+        if self.screen == Screen::Reader && self.confirm.is_none() && self.sel.is_some() {
+            const VK_C: u32 = 0x43;
+            if vk == VK_C && platform::is_ctrl_down() {
+                self.do_action(Action::CopySelection);
+                return;
+            }
+            if vk == VK_ESCAPE {
+                self.do_action(Action::ClearSelection);
+                return;
+            }
         }
 
         // Ctrl+F — поиск по книге (в читалке) или фокус поиска по библиотеке.
@@ -1327,6 +1572,7 @@ impl App {
 
     pub fn open_book(&mut self, idx: usize) {
         self.anim = None;
+        self.sel = None;
         let Some(rec) = self.store.books.get(idx).cloned() else { return };
         if crate::store::is_paged_ext(&rec.format) {
             self.open_paged_book(&rec);
@@ -1447,6 +1693,7 @@ impl App {
 
     fn back_to_library(&mut self) {
         self.anim = None;
+        self.sel = None;
         self.persist_progress();
         self.reader = None;
         self.canvas.release();
@@ -1711,6 +1958,23 @@ impl App {
                     self.panel = p;
                     self.sheet_scroll = 0.0;
                 }
+            }
+            Action::ToggleSelectText => {
+                self.store.settings.select_text = !self.store.settings.select_text;
+                self.need_save = true;
+                self.sel = None;
+                if self.store.settings.select_text {
+                    let djvu = self.reader.as_ref().and_then(|r| r.fixed.as_ref()).map_or(false, |f| !f.doc.supports_selection());
+                    if djvu {
+                        self.set_toast("Для этого документа (DjVu) выделение пока недоступно");
+                    }
+                }
+            }
+            Action::CopySelection => self.copy_selection(),
+            Action::ClearSelection => self.sel = None,
+            Action::OpenAbout => {
+                self.panel = Panel::About;
+                self.sheet_scroll = 0.0;
             }
             Action::ClosePanel => self.panel = Panel::None,
             Action::GotoChapter(i) => {

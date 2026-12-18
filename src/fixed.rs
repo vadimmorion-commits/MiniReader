@@ -22,6 +22,8 @@ pub struct PageOutlineItem {
     pub title: String,
     /// Индекс страницы с нуля.
     pub page: usize,
+    /// Вложенность в дереве закладок (0 — верхний уровень).
+    pub level: usize,
 }
 
 /// Отрендеренная страница: пиксели BGRA (порядок байт как в GDI).
@@ -48,6 +50,22 @@ pub trait PageDocument: Send + Sync {
         Vec::new()
     }
     fn page_text(&self, _page: usize) -> Option<String> {
+        None
+    }
+    /// Движок умеет выделять текст (геометрия символов).
+    fn supports_selection(&self) -> bool {
+        false
+    }
+    /// Индекс символа под точкой страницы; `fx, fy` — доли ширины/высоты от левого верхнего угла.
+    fn char_at(&self, _page: usize, _fx: f32, _fy: f32) -> Option<usize> {
+        None
+    }
+    /// Прямоугольники символов `start..=end` в долях страницы: `[left, top, right, bottom]`.
+    fn selection_rects(&self, _page: usize, _start: usize, _end: usize) -> Vec<[f32; 4]> {
+        Vec::new()
+    }
+    /// Текст символов `start..end` (`end = None` — до конца страницы).
+    fn text_range(&self, _page: usize, _start: usize, _end: Option<usize>) -> Option<String> {
         None
     }
 }
@@ -233,6 +251,8 @@ pub struct FixedPageReader {
     pub outline: Vec<PageOutlineItem>,
     /// Разрыв между страницами в логических px.
     pub gap: f32,
+    /// Где страницы нарисованы в последнем кадре: (страница, прямоугольник в логических px, доли ширины страницы от/до).
+    pub view_rects: Vec<(usize, (i32, i32, i32, i32), f32, f32)>,
     full: Vec<FullEntry>,
     previews: HashMap<usize, (Bitmap, u64)>,
     margins: HashMap<usize, (f32, f32)>,
@@ -277,6 +297,7 @@ impl FixedPageReader {
             spread: false,
             outline,
             gap: 16.0,
+            view_rects: Vec::new(),
             full: Vec::new(),
             previews: HashMap::new(),
             margins: HashMap::new(),
@@ -644,6 +665,7 @@ impl FixedPageReader {
         self.submit(wanted);
 
         // Рисуем.
+        self.view_rects.clear();
         for &i in &visible {
             let top = self.page_top(i, content_w);
             let (vis_w, ph) = self.page_display_size(i, content_w);
@@ -668,6 +690,13 @@ impl FixedPageReader {
             let vis_frac = (slot_w / vis_w).min(1.0);
             let src_w_f = out_w as f32 * vis_frac;
             let src_x_f = (out_w as f32 - src_w_f) * 0.5;
+            {
+                // Какая доля ширины страницы видна в прямоугольнике (учёт обрезки полей и масштаба).
+                let c = self.crop;
+                let fl = c + (1.0 - 2.0 * c) * (src_x_f / out_w as f32);
+                let fr = c + (1.0 - 2.0 * c) * ((src_x_f + src_w_f) / out_w as f32);
+                self.view_rects.push((i, rect_log, fl, fr));
+            }
             if let Some(idx) = self.full.iter().position(|e| e.key == key) {
                 self.full[idx].used = self.frame_no;
                 let b = self.full[idx].bmp.as_ref();

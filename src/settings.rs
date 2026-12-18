@@ -103,6 +103,8 @@ pub struct Settings {
     pub autoformat: bool,
     /// Автопроверка обновлений на GitHub Releases.
     pub updates: bool,
+    /// Версия, для которой уже показывали «Что нового».
+    pub last_seen_version: String,
     /// Режим ввода: auto / touch / mouse.
     pub input: String,
     /// Межбуквенный интервал (логические px, -1..=3).
@@ -137,6 +139,8 @@ pub struct Settings {
     pub pdf_fit_page: bool,
     /// true — «2 листа» (разворот), false — «1 лист».
     pub pdf_spread: bool,
+    /// Выделение и копирование текста (по умолчанию выключено, чтобы не мешать прокрутке).
+    pub select_text: bool,
 }
 
 impl Default for Settings {
@@ -158,6 +162,7 @@ impl Default for Settings {
             pad_v: 12.0,
             autoformat: true,
             updates: true,
+            last_seen_version: String::new(),
             input: "auto".into(),
             letter_spacing: 0.0,
             auto_theme: false,
@@ -175,6 +180,7 @@ impl Default for Settings {
             pdf_auto_crop: true,
             pdf_fit_page: false,
             pdf_spread: false,
+            select_text: false,
         }
     }
 }
@@ -241,6 +247,7 @@ impl Settings {
             pad_v: clamp_num(raw.get("padV").and_then(|v| v.as_f64()), PAD_V_RANGE, d.pad_v).round(),
             autoformat: raw.get("autoformat").and_then(|v| v.as_bool()).unwrap_or(d.autoformat),
             updates: raw.get("updates").and_then(|v| v.as_bool()).unwrap_or(d.updates),
+            last_seen_version: raw.get("lastSeenVersion").and_then(|v| v.as_str()).map(|x| x.to_string()).unwrap_or_default(),
             input: {
                 let input = raw.str_or("input", &d.input);
                 if INPUTS.iter().any(|(id, _)| *id == input) { input } else { d.input }
@@ -272,6 +279,7 @@ impl Settings {
             pdf_color_mode: clamp_num(raw.get("pdfColorMode").and_then(|v| v.as_f64()), (0.0, 2.0), d.pdf_color_mode as f64).round() as u8,
             pdf_zoom: round2(clamp_num(raw.get("pdfZoom").and_then(|v| v.as_f64()), (0.5, 4.0), d.pdf_zoom)),
             pdf_auto_crop: raw.get("pdfAutoCrop").and_then(|v| v.as_bool()).unwrap_or(d.pdf_auto_crop),
+            select_text: raw.get("selectText").and_then(|v| v.as_bool()).unwrap_or(d.select_text),
             pdf_spread: raw.get("pdfSpread").and_then(|v| v.as_bool()).unwrap_or(d.pdf_spread),
             pdf_fit_page: raw.get("pdfZoomMode").and_then(|v| v.as_str()).map_or(d.pdf_fit_page, |m| m == "fit_page"),
         }
@@ -296,6 +304,7 @@ impl Settings {
             ("padV".into(), num(self.pad_v)),
             ("autoformat".into(), Json::Bool(self.autoformat)),
             ("updates".into(), Json::Bool(self.updates)),
+            ("lastSeenVersion".into(), s(&self.last_seen_version)),
             ("input".into(), s(&self.input)),
             ("letterSpacing".into(), num(self.letter_spacing)),
             ("autoTheme".into(), Json::Bool(self.auto_theme)),
@@ -312,6 +321,7 @@ impl Settings {
             ("pdfZoom".into(), num(self.pdf_zoom)),
             ("pdfAutoCrop".into(), Json::Bool(self.pdf_auto_crop)),
             ("pdfSpread".into(), Json::Bool(self.pdf_spread)),
+            ("selectText".into(), Json::Bool(self.select_text)),
             ("pdfZoomMode".into(), s(if self.pdf_fit_page { "fit_page" } else { "fit_width" })),
         ])
     }

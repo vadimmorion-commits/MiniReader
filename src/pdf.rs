@@ -2,7 +2,7 @@
 // Реализует PageDocument из src/fixed.rs.
 
 use crate::fixed::{PageDocument, PageOutlineItem, RenderedPage};
-use std::ffi::{c_char, c_int, c_long, c_void, CString};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
 use std::sync::{Mutex, OnceLock};
 
 type Handle = *mut c_void;
@@ -51,8 +51,14 @@ struct Api {
     bm_get_first_child: Option<unsafe extern "system" fn(Handle, Handle) -> Handle>,
     bm_get_next_sibling: Option<unsafe extern "system" fn(Handle, Handle) -> Handle>,
     bm_get_title: Option<unsafe extern "system" fn(Handle, *mut u16, c_long) -> c_long>,
-    bm_get_dest: Option<unsafe extern "system" fn(Handle) -> Handle>,
+    bm_get_dest: Option<unsafe extern "system" fn(Handle, Handle) -> Handle>,
     dest_get_page_index: Option<unsafe extern "system" fn(Handle, Handle) -> c_int>,
+    text_char_at: Option<unsafe extern "system" fn(Handle, f64, f64, f64, f64) -> c_int>,
+    text_count_rects: Option<unsafe extern "system" fn(Handle, c_int, c_int) -> c_int>,
+    text_get_rect: Option<unsafe extern "system" fn(Handle, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int>,
+    bm_get_action: Option<unsafe extern "system" fn(Handle) -> Handle>,
+    action_get_type: Option<unsafe extern "system" fn(Handle) -> c_ulong>,
+    action_get_dest: Option<unsafe extern "system" fn(Handle, Handle) -> Handle>,
 }
 
 const FPDF_BITMAP_BGRA: c_int = 4;
@@ -112,6 +118,27 @@ unsafe impl Send for PdfiumDoc {}
 unsafe impl Sync for PdfiumDoc {}
 
 impl PdfiumDoc {
+    /// Загружает текстовую страницу, вызывает `f` и всё освобождает.
+    fn with_text_page<R>(&self, page: usize, f: impl FnOnce(Handle) -> R) -> Option<R> {
+        let (tp_load, tp_close) = (self.api.text_load_page?, self.api.text_close_page?);
+        let doc = self.doc.lock().ok()?;
+        unsafe {
+            let pg = (self.api.load_page)(*doc, page as c_int);
+            if pg.is_null() {
+                return None;
+            }
+            let tp = tp_load(pg);
+            if tp.is_null() {
+                (self.api.close_page)(pg);
+                return None;
+            }
+            let r = f(tp);
+            tp_close(tp);
+            (self.api.close_page)(pg);
+            Some(r)
+        }
+    }
+
     pub fn open(path: &str) -> Result<PdfiumDoc, String> {
         let dll = find_dll("pdfium.dll").ok_or_else(|| {
             "Не найден pdfium.dll. Положите его рядом с minireader.exe (или в папку libs/) — он нужен для чтения PDF.".to_string()
@@ -145,6 +172,12 @@ impl PdfiumDoc {
             bm_get_title: get_opt(lib, "FPDFBookmark_GetTitle"),
             bm_get_dest: get_opt(lib, "FPDFBookmark_GetDest"),
             dest_get_page_index: get_opt(lib, "FPDFDest_GetDestPageIndex"),
+            text_char_at: get_opt(lib, "FPDFText_GetCharIndexAtPos"),
+            text_count_rects: get_opt(lib, "FPDFText_CountRects"),
+            text_get_rect: get_opt(lib, "FPDFText_GetRect"),
+            bm_get_action: get_opt(lib, "FPDFBookmark_GetAction"),
+            action_get_type: get_opt(lib, "FPDFAction_GetType"),
+            action_get_dest: get_opt(lib, "FPDFAction_GetDest"),
         }));
         static INIT: OnceLock<()> = OnceLock::new();
         INIT.get_or_init(|| unsafe { (api.init_library)() });
@@ -240,8 +273,75 @@ impl PageDocument for PdfiumDoc {
         let doc = self.doc.lock().ok();
         let Some(doc) = doc.as_deref() else { return Vec::new() };
         let mut out = Vec::new();
-        walk_outline(self.api, *doc, bm_first, bm_next, bm_title, bm_dest, dest_idx, &mut out, 0);
+        let fns = OutlineFns { first: bm_first, next: bm_next, title: bm_title, get_dest: bm_dest, dest_page: dest_idx };
+        walk_outline(self.api, *doc, &fns, std::ptr::null_mut(), &mut out, 0);
         out
+    }
+
+    fn supports_selection(&self) -> bool {
+        self.api.text_load_page.is_some() && self.api.text_char_at.is_some() && self.api.text_get_rect.is_some()
+    }
+
+    fn char_at(&self, page: usize, fx: f32, fy: f32) -> Option<usize> {
+        let char_at = self.api.text_char_at?;
+        let (pw, ph) = self.page_size(page);
+        self.with_text_page(page, |tp| unsafe {
+            // Страница в пунктах, начало координат — левый нижний угол.
+            let (x, y) = (fx as f64 * pw as f64, (1.0 - fy as f64) * ph as f64);
+            let mut i = char_at(tp, x, y, 6.0, 6.0);
+            if i < 0 {
+                i = char_at(tp, x, y, 30.0, 30.0);
+            }
+            (i >= 0).then_some(i as usize)
+        })
+        .flatten()
+    }
+
+    fn selection_rects(&self, page: usize, start: usize, end: usize) -> Vec<[f32; 4]> {
+        let (Some(count_rects), Some(get_rect)) = (self.api.text_count_rects, self.api.text_get_rect) else {
+            return Vec::new();
+        };
+        let (pw, ph) = self.page_size(page);
+        if pw <= 0.0 || ph <= 0.0 || end < start {
+            return Vec::new();
+        }
+        self.with_text_page(page, |tp| unsafe {
+            // end == usize::MAX — до конца страницы (в PDFium count = -1).
+            let count = if end == usize::MAX { -1 } else { (end - start + 1) as c_int };
+            let n = count_rects(tp, start as c_int, count);
+            let mut out = Vec::new();
+            for i in 0..n.max(0) {
+                let (mut l, mut t, mut r, mut b) = (0f64, 0f64, 0f64, 0f64);
+                if get_rect(tp, i, &mut l, &mut t, &mut r, &mut b) != 0 {
+                    out.push([
+                        (l as f32 / pw).clamp(0.0, 1.0),
+                        (1.0 - t as f32 / ph).clamp(0.0, 1.0),
+                        (r as f32 / pw).clamp(0.0, 1.0),
+                        (1.0 - b as f32 / ph).clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    fn text_range(&self, page: usize, start: usize, end: Option<usize>) -> Option<String> {
+        let (count_chars, get_text) = (self.api.text_count_chars?, self.api.text_get_text?);
+        self.with_text_page(page, |tp| unsafe {
+            let n = count_chars(tp).max(0) as usize;
+            let e = end.unwrap_or(n).min(n);
+            if start >= e {
+                return String::new();
+            }
+            let mut buf = vec![0u16; e - start + 1];
+            let got = get_text(tp, start as c_int, (e - start) as c_int, buf.as_mut_ptr());
+            if got <= 0 {
+                return String::new();
+            }
+            buf.truncate(got as usize);
+            String::from_utf16_lossy(&buf).trim_end_matches('\0').replace("\r\n", "\n")
+        })
     }
 
     fn page_text(&self, page: usize) -> Option<String> {
@@ -283,36 +383,55 @@ impl PageDocument for PdfiumDoc {
     }
 }
 
-fn walk_outline(
-    api: &Api,
-    doc: Handle,
+struct OutlineFns {
     first: unsafe extern "system" fn(Handle, Handle) -> Handle,
     next: unsafe extern "system" fn(Handle, Handle) -> Handle,
     title: unsafe extern "system" fn(Handle, *mut u16, c_long) -> c_long,
-    get_dest: unsafe extern "system" fn(Handle) -> Handle,
+    get_dest: unsafe extern "system" fn(Handle, Handle) -> Handle,
     dest_page: unsafe extern "system" fn(Handle, Handle) -> c_int,
-    out: &mut Vec<PageOutlineItem>,
-    depth: usize,
-) {
+}
+
+/// Страница, на которую ведёт закладка: прямой /Dest или действие GoTo (/A).
+fn bookmark_page(api: &Api, doc: Handle, f: &OutlineFns, bm: Handle) -> i32 {
+    unsafe {
+        let mut dest = (f.get_dest)(doc, bm);   // FPDFBookmark_GetDest(document, bookmark)
+        if dest.is_null() {
+            // Многие генераторы PDF пишут переход как /A << /S /GoTo /D ... >> без /Dest.
+            if let (Some(get_action), Some(action_type), Some(action_dest)) =
+                (api.bm_get_action, api.action_get_type, api.action_get_dest)
+            {
+                let act = get_action(bm);
+                const PDFACTION_GOTO: c_ulong = 1;
+                if !act.is_null() && action_type(act) == PDFACTION_GOTO {
+                    dest = action_dest(doc, act);
+                }
+            }
+        }
+        if dest.is_null() {
+            -1
+        } else {
+            (f.dest_page)(doc, dest)
+        }
+    }
+}
+
+/// Обходит детей закладки `parent` (NULL — корень дерева), затем рекурсивно — их детей.
+fn walk_outline(api: &Api, doc: Handle, f: &OutlineFns, parent: Handle, out: &mut Vec<PageOutlineItem>, depth: usize) {
     if depth > 16 {
         return;
     }
-    let mut bm = unsafe { first(doc, std::ptr::null_mut()) };
+    let mut bm = unsafe { (f.first)(doc, parent) };
     let mut guard = 0;
     while !bm.is_null() && guard < 4096 {
         guard += 1;
-        let t = Self_::title_utf16(api, bm, title);
-        let dest = unsafe { get_dest(bm) };
-        let page = if dest.is_null() { -1 } else { unsafe { dest_page(doc, dest) } };
+        let t = Self_::title_utf16(api, bm, f.title);
+        let page = bookmark_page(api, doc, f, bm);
         if !t.is_empty() && page >= 0 {
-            out.push(PageOutlineItem { title: t, page: page as usize });
+            out.push(PageOutlineItem { title: t, page: page as usize, level: depth });
         }
-        // Дети закладки.
-        let child = unsafe { first(doc, bm) };
-        if !child.is_null() {
-            walk_outline(api, doc, first, next, title, get_dest, dest_page, out, depth + 1);
-        }
-        bm = unsafe { next(doc, bm) };
+        // Дети именно этой закладки.
+        walk_outline(api, doc, f, bm, out, depth + 1);
+        bm = unsafe { (f.next)(doc, bm) };
     }
 }
 

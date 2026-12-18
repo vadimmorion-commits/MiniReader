@@ -32,6 +32,25 @@ struct Palette {
     danger: u32,
 }
 
+/// Перенос текста по словам под заданную ширину (логические px).
+fn wrap_text(key: FontKey, text: &str, width: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if cur.is_empty() || platform::measure_text(key, &cand) <= width {
+            cur = cand;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 /// Подпись масштаба PDF/DjVu: 100% — страница по ширине области чтения.
 fn pdf_zoom_label(s: &crate::settings::Settings) -> String {
     if s.pdf_fit_page {
@@ -1699,6 +1718,7 @@ impl App {
             (info, reader.book.title.clone())
             }
         };
+        self.paint_selection(p, pal, tok, ctop, ch, w);
         for ((fx, fy, fw, fh), nidx) in footnote_hits {
             self.hit(fx, fy, fw, fh, 4, Action::ShowFootnote(nidx));
         }
@@ -2136,6 +2156,7 @@ impl App {
             Panel::Toc => "Оглавление",
             Panel::Bookmarks => "Закладки",
             Panel::Settings => "Настройки",
+            Panel::About => "О программе",
             Panel::None => "",
         };
         let head_h = if tok.mouse { 50 } else { 58 };
@@ -2168,8 +2189,193 @@ impl App {
             Panel::Toc => self.paint_toc(p, pal, tok, rx, rows_top, rw, rows_h),
             Panel::Bookmarks => self.paint_bookmarks(p, pal, tok, rx, rows_top, rw, rows_h),
             Panel::Settings => self.paint_settings(p, pal, tok, rx, rows_top, rw, rows_h),
+            Panel::About => self.paint_about(p, pal, tok, rx, rows_top, rw, rows_h),
             Panel::None => {}
         }
+    }
+
+    /// Подсветка выделенного текста и плашка «Копировать / Снять».
+    fn paint_selection(&mut self, p: &Painter, pal: &Palette, tok: UiTokens, ctop: i32, ch: i32, w: i32) {
+        self.sel_pill = None;
+        let Some(sel) = self.sel else { return };
+        if sel.is_empty() {
+            return;
+        }
+        let (s, e) = sel.ordered();
+        let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+        {
+            let Some(r) = &self.reader else { return };
+            if let Some(f) = &r.fixed {
+                if self.sel_cache.len() > 96 {
+                    self.sel_cache.clear();
+                }
+                for (page, rect, fl, fr) in &f.view_rects {
+                    if *page < s.unit || *page > e.unit || *fr <= *fl {
+                        continue;
+                    }
+                    let a = if *page == s.unit { s.ch } else { 0 };
+                    let b = if *page == e.unit { e.ch } else { usize::MAX };
+                    let doc = f.doc.clone();
+                    let list = self.sel_cache.entry((*page, a, b)).or_insert_with(|| doc.selection_rects(*page, a, b));
+                    for q in list.iter() {
+                        let x0 = rect.0 as f32 + (q[0] - fl) / (fr - fl) * rect.2 as f32;
+                        let x1 = rect.0 as f32 + (q[2] - fl) / (fr - fl) * rect.2 as f32;
+                        let y0 = rect.1 as f32 + q[1] * rect.3 as f32;
+                        let y1 = rect.1 as f32 + q[3] * rect.3 as f32;
+                        rects.push((x0.round() as i32, y0.round() as i32, ((x1 - x0).round() as i32).max(2), ((y1 - y0).round() as i32).max(2)));
+                    }
+                }
+            } else {
+                let layout = &r.layout;
+                let col_x = (w - layout.params.width) / 2;
+                let family = layout.params.family;
+                let measure = move |wd: &crate::layout::Word, t: &str| {
+                    platform::measure_text(platform::font_key_for(family, wd.px, wd.style.bold, wd.style.italic), t)
+                };
+                let first = layout.top_line_index(r.scroll);
+                let mut last = first;
+                while last < layout.lines.len() && (layout.lines[last].y as f64) < r.scroll + ch as f64 {
+                    last += 1;
+                }
+                for (rx, ry, rw, rh) in crate::selection::reflow_rects(layout, s, e, first..last, &measure) {
+                    rects.push((col_x + rx, ctop + ry - r.scroll.round() as i32, rw, rh));
+                }
+            }
+        }
+        let clip = p.push_clip(0, ctop, w, ch);
+        for (x, y, rw, rh) in rects {
+            p.scrim(x, y, rw, rh, pal.accent, 85);
+        }
+        p.pop_clip(clip);
+
+        // Плавающая плашка действий — только когда жест выделения закончен.
+        if !self.sel_dragging {
+            let (bh, gap) = (if tok.mouse { 36 } else { 46 }, 8);
+            let (cw, xw) = (150, 110);
+            let pw = cw + xw + gap + 16;
+            let px = (w - pw) / 2;
+            let py = ctop + ch - bh - 22;
+            p.round_rect(px, py, pw, bh + 16, tok.radius_card, pal.surface);
+            p.border_round_rect(px, py, pw, bh + 16, tok.radius_card, pal.border, 1);
+            let by = py + 8;
+            let (bg, fg) = self.btn_fill(pal, px + 8, by, cw, bh, true, true);
+            p.round_rect(px + 8, by, cw, bh, tok.radius_btn, bg);
+            p.text_center("Копировать", px + 8, by, cw, bh, sans(14, true), fg);
+            self.hit(px + 8, by, cw, bh, tok.radius_btn, Action::CopySelection);
+            let (bg2, fg2) = self.btn_fill(pal, px + 8 + cw + gap, by, xw, bh, false, true);
+            p.round_rect(px + 8 + cw + gap, by, xw, bh, tok.radius_btn, bg2);
+            p.text_center("Снять", px + 8 + cw + gap, by, xw, bh, sans(14, true), fg2);
+            self.hit(px + 8 + cw + gap, by, xw, bh, tok.radius_btn, Action::ClearSelection);
+            self.sel_pill = Some((px, py, pw, bh + 16));
+        }
+    }
+
+    /// «О программе»: версия и обновления, что нового, краткая инструкция (прокручивается).
+    fn paint_about(&mut self, p: &Painter, pal: &Palette, tok: UiTokens, rx: i32, rows_top: i32, rw: i32, rows_h: i32) {
+        use crate::about::Kind;
+        let pad = 16;
+        let tw = (rw - 2 * pad).max(120);
+        let body = sans(14, false);
+        let bold = sans(14, true);
+        let btn_h = if tok.mouse { 38 } else { 46 };
+
+        // Раскладка: сначала считаем высоту содержимого, потом рисуем со смещением прокрутки.
+        enum It {
+            Title(String),
+            Status(String),
+            Button(String, Action, bool),
+            Head(String),
+            Sub(String),
+            Text(Vec<String>, bool),
+        }
+        let ver = crate::update::current_version();
+        let mut items: Vec<It> = vec![It::Title(format!("MiniReader {ver}"))];
+        let status = if self.update_installing {
+            "Устанавливается обновление…".to_string()
+        } else if self.update_checking {
+            "Проверяю обновления…".to_string()
+        } else if let Some(u) = &self.update {
+            format!("Доступна новая версия {}", u.version)
+        } else {
+            "Установлена последняя известная версия".to_string()
+        };
+        items.push(It::Status(status));
+        match &self.update {
+            Some(u) => items.push(It::Button(format!("Установить версию {}", u.version), Action::AskInstallUpdate, true)),
+            None => items.push(It::Button("Проверить обновления".to_string(), Action::CheckUpdates, false)),
+        }
+        items.push(It::Head("Что нового".to_string()));
+        for l in crate::about::whats_new(3) {
+            match l.kind {
+                Kind::Sub => items.push(It::Sub(l.text)),
+                _ => items.push(It::Text(wrap_text(body, &l.text, tw - 18), true)),
+            }
+        }
+        items.push(It::Head("Как пользоваться".to_string()));
+        for l in crate::about::help() {
+            items.push(It::Text(wrap_text(body, &l.text, tw - 18), true));
+        }
+
+        let line_h = 21;
+        let height_of = |it: &It| -> i32 {
+            match it {
+                It::Title(_) => 40,
+                It::Status(_) => 26,
+                It::Button(..) => btn_h + 14,
+                It::Head(_) => 46,
+                It::Sub(_) => 30,
+                It::Text(lines, _) => lines.len() as i32 * line_h + 6,
+            }
+        };
+        let total: i32 = items.iter().map(&height_of).sum::<i32>() + 12;
+        self.sheet_max_scroll = (total - rows_h).max(0) as f64;
+        self.sheet_scroll = self.sheet_scroll.clamp(0.0, self.sheet_max_scroll);
+
+        let clip = p.push_clip(rx, rows_top, rw, rows_h);
+        let mut y = rows_top - self.sheet_scroll.round() as i32;
+        let x = rx + pad;
+        for it in &items {
+            let h = height_of(it);
+            if y + h >= rows_top && y <= rows_top + rows_h {
+                match it {
+                    It::Title(t) => {
+                        p.text_box(t, x, y + 4, tw, 34, serif(24, true, false), pal.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                    }
+                    It::Status(t) => {
+                        p.text_box(t, x, y, tw, 24, body, pal.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                    }
+                    It::Button(label, action, primary) => {
+                        let bw = tw.min(300);
+                        let by = y + 4;
+                        let enabled = !self.update_installing && !self.update_checking;
+                        let (bg, fg) = self.btn_fill(pal, x, by, bw, btn_h, *primary, enabled);
+                        p.round_rect(x, by, bw, btn_h, tok.radius_btn, bg);
+                        p.text_box(label, x + 8, by, bw - 16, btn_h, bold, fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+                        if enabled && by >= rows_top && by + btn_h <= rows_top + rows_h {
+                            self.hit(x, by, bw, btn_h, tok.radius_btn, action.clone());
+                        }
+                    }
+                    It::Head(t) => {
+                        p.text_box(t, x, y + 14, tw, 26, sans(17, true), pal.accent, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                        p.fill_rect(x, y + 42, tw, 1, pal.border);
+                    }
+                    It::Sub(t) => {
+                        p.text_box(t, x, y + 6, tw, 24, bold, pal.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                    }
+                    It::Text(lines, bullet) => {
+                        for (i, ln) in lines.iter().enumerate() {
+                            let ly = y + 3 + i as i32 * line_h;
+                            if *bullet && i == 0 {
+                                p.circle_fill(x + 5, ly + line_h / 2, 2, pal.accent);
+                            }
+                            p.text_box(ln, x + 18, ly, tw - 18, line_h, body, pal.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                        }
+                    }
+                }
+            }
+            y += h;
+        }
+        p.pop_clip(clip);
     }
 
     fn paint_toc(&mut self, p: &Painter, pal: &Palette, tok: UiTokens, rx: i32, rows_top: i32, rw: i32, rows_h: i32) {
@@ -2181,7 +2387,8 @@ impl App {
                 .iter()
                 .map(|o| {
                     let t = o.title.trim();
-                    if t.is_empty() { format!("Стр. {}", o.page + 1) } else { t.to_string() }
+                    let t = if t.is_empty() { format!("Стр. {}", o.page + 1) } else { t.to_string() };
+                    format!("{}{}", "    ".repeat(o.level.min(4)), t)
                 })
                 .collect(),
             None => Vec::new(),
@@ -2384,7 +2591,7 @@ impl App {
             all_fonts.push((format!("custom:{}", cf), cf.clone()));
         }
 
-        let rows: [(&str, u8); 30] = [
+        let rows: [(&str, u8); 32] = [
             ("Шрифт", 0),
             ("Размер шрифта", 1),
             ("Межстрочный интервал", 2),
@@ -2414,6 +2621,8 @@ impl App {
             ("Режим ввода", 14),
             ("Автообновление", 15),
             ("Обновления", 16),
+            ("Выделение и копирование текста", 31),
+            ("О программе", 30),
             ("Закрыть книгу", 13),
         ];
 
@@ -2696,6 +2905,14 @@ impl App {
                                 let short = if cwid < 110 && *iid == "mouse" { "Мышь" } else { *ilabel };
                                 self.chip(p, pal, tok, ix, cy, cwid, ctrl_h, short, sel, true, visible, Action::SetInput(ii));
                             }
+                        }
+                        31 => {
+                            let lbl = if s.select_text { "Вкл" } else { "Выкл" };
+                            self.chip(p, pal, tok, x1, cy, 96.min(cw), ctrl_h, lbl, s.select_text, true, visible, Action::ToggleSelectText);
+                        }
+                        30 => {
+                            let lbl = format!("v{} · что нового, инструкция", crate::update::current_version());
+                            self.chip(p, pal, tok, x1, cy, cw.min(320), ctrl_h, &lbl, false, true, visible, Action::OpenAbout);
                         }
                         15 => {
                             let lbl = if s.updates { "Вкл" } else { "Выкл" };

@@ -1399,6 +1399,51 @@ pub const WM_APP_UPDATE: u32 = 0x8000 + 1;
 pub const WM_APP_UPDATE_INSTALLED: u32 = 0x8000 + 2;
 pub const WM_APP_WAKE: u32 = 0x8000 + 3;
 
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: HWND) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+}
+
+/// Кладёт текст в буфер обмена Windows (Юникод). Переводы строк — в формате `\r\n`.
+pub fn set_clipboard_text(text: &str) -> bool {
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+    let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let wide: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(HWND_MAIN) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        let mut ok = false;
+        if !mem.is_null() {
+            let dst = GlobalLock(mem) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                GlobalUnlock(mem);
+                // После успешного SetClipboardData память принадлежит системе.
+                ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+            }
+            if !ok {
+                GlobalFree(mem);
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
 /// Будит окно из фонового потока (результат рендера страницы готов).
 pub fn post_wake() {
     unsafe {
