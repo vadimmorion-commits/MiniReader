@@ -109,6 +109,8 @@ pub enum Action {
     /// PDF/DjVu: переключить автообрезку полей.
     TogglePdfAutoCrop,
     TogglePdfFitPage,
+    ToggleBarBottom,
+    TogglePdfSpread,
 }
 
 pub struct Hit {
@@ -365,7 +367,9 @@ impl App {
     }
 
     pub fn bottom_bar_h(&self) -> i32 {
-        if self.store.settings.single_bar {
+        if self.bar_at_bottom() {
+            self.top_bar_h()
+        } else if self.store.settings.single_bar {
             0
         } else if !self.store.settings.show_nav_buttons {
             26
@@ -376,8 +380,13 @@ impl App {
         }
     }
 
+    /// Единая панель стоит внизу экрана.
+    pub fn bar_at_bottom(&self) -> bool {
+        self.store.settings.single_bar && self.store.settings.single_bar_bottom
+    }
+
     pub fn reader_content_rect(&self) -> (i32, i32, i32) {
-        let show_top = self.store.settings.single_bar
+        let show_top = (self.store.settings.single_bar && !self.bar_at_bottom())
             || self.store.settings.panels
             || self.store.settings.zones == "buttons"
             || self.mouse_mode();
@@ -492,21 +501,29 @@ impl App {
     pub fn apply_pdf_zoom(&mut self) {
         let (_, _, ch) = self.reader_content_rect();
         let (fit, zoom) = (self.store.settings.pdf_fit_page, self.store.settings.pdf_zoom as f32);
+        let spread = self.store.settings.pdf_spread;
         let w = self.win_w as f32;
         if let Some(r) = self.reader.as_mut() {
             if let Some(f) = r.fixed.as_mut() {
                 let page = f.current_page_at(r.scroll, w);
+                let spread_changed = f.spread != spread;
+                f.set_spread(spread);
                 let new_zoom = if fit {
-                    let (pw, ph) = f.doc.page_size(page);
-                    if pw > 0.0 && ph > 0.0 {
-                        (ch as f32 / (w * ph / pw)).clamp(0.2, 1.0)
+                    // Высота страницы при масштабе 1 (с учётом обрезки полей и разворота).
+                    let h1 = f.page_display_size(page, w).1 / f.zoom.max(0.01);
+                    if h1 > 1.0 {
+                        (ch as f32 / h1).clamp(0.2, 1.0)
                     } else {
                         1.0
                     }
                 } else {
                     zoom
                 };
-                if (new_zoom - f.zoom).abs() > 1e-4 {
+                if spread_changed {
+                    f.zoom = new_zoom;
+                    f.zoom_changed();
+                    r.scroll = f.scroll_to_page(page, w);
+                } else if (new_zoom - f.zoom).abs() > 1e-4 {
                     f.zoom = new_zoom;
                     f.zoom_changed();
                     r.scroll = f.scroll_to_page(page, w);
@@ -619,6 +636,7 @@ impl App {
                 let _ = rect;
                 if (new_scale - self.scale).abs() > 0.001 {
                     self.scale = new_scale;
+                    platform::set_measure_scale(new_scale);
                     self.need_relayout = true;
                 }
                 let w = (self.phys_w as f32 / self.scale).round() as i32;
@@ -1822,6 +1840,11 @@ impl App {
                 self.need_relayout = true;
                 self.need_save = true;
             }
+            Action::ToggleBarBottom => {
+                self.store.settings.single_bar_bottom = !self.store.settings.single_bar_bottom;
+                self.need_relayout = true;
+                self.need_save = true;
+            }
             Action::ToggleSingleBar => {
                 self.store.settings.single_bar = !self.store.settings.single_bar;
                 self.need_relayout = true;
@@ -1861,6 +1884,11 @@ impl App {
                         f.cache_clear();
                     }
                 }
+            }
+            Action::TogglePdfSpread => {
+                self.store.settings.pdf_spread = !self.store.settings.pdf_spread;
+                self.need_save = true;
+                self.apply_pdf_zoom();
             }
             Action::TogglePdfFitPage => {
                 self.store.settings.pdf_fit_page = !self.store.settings.pdf_fit_page;

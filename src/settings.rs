@@ -117,6 +117,8 @@ pub struct Settings {
     pub show_nav_buttons: bool,
     /// Объединить верхнюю и нижнюю панели в одну компактную панель только с иконками.
     pub single_bar: bool,
+    /// Единая панель внизу экрана (singleBarPos = "bottom"), иначе вверху.
+    pub single_bar_bottom: bool,
     /// Растянуть текст на всю полезную ширину окна (игнорировать ограничение measure).
     pub full_width: bool,
     /// Ширина правой зоны листания вперёд (0.40 / 0.50 / 0.60).
@@ -133,6 +135,8 @@ pub struct Settings {
     pub pdf_auto_crop: bool,
     /// true — «Страница целиком» (pdfZoomMode = fit_page), false — «По ширине» (fit_width).
     pub pdf_fit_page: bool,
+    /// true — «2 листа» (разворот), false — «1 лист».
+    pub pdf_spread: bool,
 }
 
 impl Default for Settings {
@@ -161,6 +165,7 @@ impl Default for Settings {
             library_sort: "recent".into(),
             show_nav_buttons: true,
             single_bar: false,
+            single_bar_bottom: false,
             full_width: false,
             right_zone_pct: 0.50,
             touch_scroll: true,
@@ -169,6 +174,7 @@ impl Default for Settings {
             pdf_zoom: 1.0,
             pdf_auto_crop: true,
             pdf_fit_page: false,
+            pdf_spread: false,
         }
     }
 }
@@ -255,6 +261,7 @@ impl Settings {
             },
             show_nav_buttons: raw.get("showNavButtons").and_then(|v| v.as_bool()).unwrap_or(d.show_nav_buttons),
             single_bar: raw.get("singleBar").and_then(|v| v.as_bool()).unwrap_or(d.single_bar),
+            single_bar_bottom: raw.get("singleBarPos").and_then(|v| v.as_str()).map_or(d.single_bar_bottom, |m| m == "bottom"),
             full_width: raw.get("fullWidth").and_then(|v| v.as_bool()).unwrap_or(d.full_width),
             right_zone_pct: {
                 let rz = raw.get("rightZonePct").and_then(|v| v.as_f64()).unwrap_or(d.right_zone_pct);
@@ -265,6 +272,7 @@ impl Settings {
             pdf_color_mode: clamp_num(raw.get("pdfColorMode").and_then(|v| v.as_f64()), (0.0, 2.0), d.pdf_color_mode as f64).round() as u8,
             pdf_zoom: round2(clamp_num(raw.get("pdfZoom").and_then(|v| v.as_f64()), (0.5, 4.0), d.pdf_zoom)),
             pdf_auto_crop: raw.get("pdfAutoCrop").and_then(|v| v.as_bool()).unwrap_or(d.pdf_auto_crop),
+            pdf_spread: raw.get("pdfSpread").and_then(|v| v.as_bool()).unwrap_or(d.pdf_spread),
             pdf_fit_page: raw.get("pdfZoomMode").and_then(|v| v.as_str()).map_or(d.pdf_fit_page, |m| m == "fit_page"),
         }
     }
@@ -295,6 +303,7 @@ impl Settings {
             ("librarySort".into(), s(&self.library_sort)),
             ("showNavButtons".into(), Json::Bool(self.show_nav_buttons)),
             ("singleBar".into(), Json::Bool(self.single_bar)),
+            ("singleBarPos".into(), s(if self.single_bar_bottom { "bottom" } else { "top" })),
             ("fullWidth".into(), Json::Bool(self.full_width)),
             ("rightZonePct".into(), num(self.right_zone_pct)),
             ("touchScroll".into(), Json::Bool(self.touch_scroll)),
@@ -302,6 +311,7 @@ impl Settings {
             ("pdfColorMode".into(), num(self.pdf_color_mode as f64)),
             ("pdfZoom".into(), num(self.pdf_zoom)),
             ("pdfAutoCrop".into(), Json::Bool(self.pdf_auto_crop)),
+            ("pdfSpread".into(), Json::Bool(self.pdf_spread)),
             ("pdfZoomMode".into(), s(if self.pdf_fit_page { "fit_page" } else { "fit_width" })),
         ])
     }

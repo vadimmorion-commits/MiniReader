@@ -217,6 +217,9 @@ struct FullEntry {
     used: u64,
 }
 
+/// Зазор между страницами разворота, логические px.
+const SPREAD_GAP: f32 = 12.0;
+
 pub struct FixedPageReader {
     pub doc: Arc<dyn PageDocument>,
     /// Индекс текущей страницы (по верхней границе области чтения).
@@ -225,6 +228,8 @@ pub struct FixedPageReader {
     pub zoom: f32,
     pub color_mode: PageColorMode,
     pub auto_crop: bool,
+    /// Режим «разворот»: по две страницы в ряд (обложка — отдельно).
+    pub spread: bool,
     pub outline: Vec<PageOutlineItem>,
     /// Разрыв между страницами в логических px.
     pub gap: f32,
@@ -269,6 +274,7 @@ impl FixedPageReader {
             zoom: zoom.clamp(0.5, 4.0),
             color_mode: PageColorMode::from_u8(color_mode),
             auto_crop,
+            spread: false,
             outline,
             gap: 16.0,
             full: Vec::new(),
@@ -295,10 +301,56 @@ impl FixedPageReader {
         self.doc.page_count()
     }
 
+    /// Ширина «слота» одной страницы: вся область чтения или половина (разворот).
+    pub fn slot_w(&self, content_w: f32) -> f32 {
+        if self.spread {
+            ((content_w - SPREAD_GAP) * 0.5).max(40.0)
+        } else {
+            content_w
+        }
+    }
+
+    /// Первая страница ряда, в котором лежит `page` (в разворотах: [0], [1,2], [3,4], …).
+    pub fn row_first(&self, page: usize) -> usize {
+        if !self.spread {
+            return page;
+        }
+        if self.page_count() > 2 {
+            if page == 0 { 0 } else { page - (page - 1) % 2 }
+        } else {
+            page - page % 2
+        }
+    }
+
+    /// Сколько страниц в ряду, начинающемся со страницы `first`.
+    fn row_len(&self, first: usize) -> usize {
+        let n = self.page_count();
+        if !self.spread {
+            return 1;
+        }
+        if first == 0 && n > 2 {
+            return 1;
+        }
+        (n - first).min(2)
+    }
+
+    /// Левая граница слота страницы в области чтения (логические px).
+    fn slot_x(&self, page: usize, content_w: f32) -> f32 {
+        let sw = self.slot_w(content_w);
+        let first = self.row_first(page);
+        if self.row_len(first) == 1 {
+            (content_w - sw) * 0.5
+        } else if page == first {
+            0.0
+        } else {
+            sw + SPREAD_GAP
+        }
+    }
+
     /// Размер страницы на экране при текущем масштабе: (видимая ширина, высота), логические px.
     pub fn page_display_size(&self, page: usize, content_w: f32) -> (f32, f32) {
         let (pw, ph) = self.doc.page_size(page);
-        let vis_w = content_w * self.zoom;
+        let vis_w = self.slot_w(content_w) * self.zoom;
         if pw <= 0.0 || ph <= 0.0 {
             return (vis_w, vis_w * 1.414);
         }
@@ -310,9 +362,16 @@ impl FixedPageReader {
         let n = self.page_count();
         let mut v = Vec::with_capacity(n + 1);
         let mut y = 0.0f32;
-        for i in 0..n {
-            v.push(y);
-            y += self.page_display_size(i, content_w).1 + self.gap;
+        let mut i = 0;
+        while i < n {
+            let len = self.row_len(i);
+            let mut rh = 0.0f32;
+            for k in 0..len {
+                v.push(y);
+                rh = rh.max(self.page_display_size(i + k, content_w).1);
+            }
+            y += rh + self.gap;
+            i += len;
         }
         v.push(y);
         v
@@ -362,6 +421,14 @@ impl FixedPageReader {
         }
     }
 
+    /// Переключает «1 лист / 2 листа (разворот)».
+    pub fn set_spread(&mut self, on: bool) {
+        if self.spread != on {
+            self.spread = on;
+            self.zoom_changed();
+        }
+    }
+
     /// Пересчитать общую обрезку полей (после переключения «Обрезка полей»).
     pub fn reset_crop(&mut self) {
         self.crop_locked = false;
@@ -388,38 +455,30 @@ impl FixedPageReader {
             return self.offsets[page.min(n)];
         }
         let n = page.min(self.page_count());
-        let mut y = 0.0;
-        for i in 0..n {
-            y += self.page_display_size(i, content_w).1 + self.gap;
-        }
-        y
+        self.build_offsets(content_w)[n]
     }
 
     pub fn current_page_at(&self, scroll: f64, content_w: f32) -> usize {
         let y = scroll as f32;
         let n = self.page_count().max(1);
-        if self.offsets_ok(content_w) {
-            let mut lo = 0usize;
-            let mut hi = n - 1;
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if y < self.offsets[mid + 1] - self.gap * 0.5 {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
+        let built;
+        let off: &Vec<f32> = if self.offsets_ok(content_w) {
+            &self.offsets
+        } else {
+            built = self.build_offsets(content_w);
+            &built
+        };
+        // Последняя страница, чей ряд начался не ниже y + gap/2; затем — первая страница ряда.
+        let (mut lo, mut hi) = (0usize, n - 1);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if off[mid] <= y + self.gap * 0.5 {
+                lo = mid;
+            } else {
+                hi = mid - 1;
             }
-            return lo;
         }
-        let mut top = 0.0f32;
-        for i in 0..n {
-            let (_, ph) = self.page_display_size(i, content_w);
-            if y < top + ph + self.gap * 0.5 {
-                return i;
-            }
-            top += ph + self.gap;
-        }
-        n - 1
+        self.row_first(lo)
     }
 
     /// Прокрутка, при которой `page` стоит у верхней границы. Запоминает страницу как текущую.
@@ -509,7 +568,6 @@ impl FixedPageReader {
         }
         let view_top = *scroll as f32;
         let view_bottom = view_top + h as f32;
-        let phys_w = (w as f32 * scale).round() as i32;
         let mid = view_top + h as f32 * 0.5;
 
         // Видимые страницы.
@@ -525,12 +583,14 @@ impl FixedPageReader {
                 visible.push(i);
             }
         }
-        // Страница, начавшаяся выше `first` и всё ещё видимая, учтена current_page_at (≤ gap/2 допуск).
-        if first > 0 {
-            let i = first - 1;
-            let top = self.page_top(i, content_w);
-            if top + self.page_display_size(i, content_w).1 >= view_top {
-                visible.insert(0, i);
+        // Страницы предыдущего ряда, ещё видимые у верхней кромки.
+        for back in 1..=if self.spread { 2 } else { 1 } {
+            if first >= back {
+                let i = first - back;
+                let top = self.page_top(i, content_w);
+                if top + self.page_display_size(i, content_w).1 >= view_top {
+                    visible.insert(0, i);
+                }
             }
         }
 
@@ -587,10 +647,13 @@ impl FixedPageReader {
         for &i in &visible {
             let top = self.page_top(i, content_w);
             let (vis_w, ph) = self.page_display_size(i, content_w);
-            let shown_w = vis_w.min(content_w);
+            let slot_w = self.slot_w(content_w);
+            let slot_x = self.slot_x(i, content_w);
+            let shown_w = vis_w.min(slot_w);
+            let x_off = slot_x + (slot_w - shown_w) * 0.5;
             let dst_y = ((top - view_top) * scale).round() as i32;
             let rect_log = (
-                ((content_w - shown_w) * 0.5).round() as i32,
+                x_off.round() as i32,
                 y + (top - view_top).round() as i32,
                 shown_w.round() as i32,
                 ph.round() as i32,
@@ -599,10 +662,10 @@ impl FixedPageReader {
             let nat_full = (vis_w / (1.0 - 2.0 * self.crop) * scale).round() as i32;
             let nat_h = (ph * scale).round().max(1.0) as i32;
             let nat_w = (shown_w * scale).round().max(1.0) as i32;
-            let nat_x = (((content_w - shown_w) * 0.5) * scale).round() as i32;
+            let nat_x = (x_off * scale).round() as i32;
             let out_w = (key.full_px - 2 * key.x0).max(16);
             // Доля видимой части обрезанной страницы (при zoom > 1 видим только центр).
-            let vis_frac = (content_w / vis_w).min(1.0);
+            let vis_frac = (slot_w / vis_w).min(1.0);
             let src_w_f = out_w as f32 * vis_frac;
             let src_x_f = (out_w as f32 - src_w_f) * 0.5;
             if let Some(idx) = self.full.iter().position(|e| e.key == key) {
@@ -612,7 +675,7 @@ impl FixedPageReader {
                 let sx = (src_x_f.round() as i32).clamp(0, b.w - sw);
                 // Размер совпал с экранным — 1:1 (быстрый BitBlt); иначе растягиваем.
                 let dst_px = if key.full_px == nat_full {
-                    (((phys_w - sw) / 2).max(0), dst_y, sw, b.h)
+                    (nat_x + ((nat_w - sw) / 2).max(0), dst_y, sw, b.h)
                 } else {
                     (nat_x, dst_y, nat_w, nat_h)
                 };

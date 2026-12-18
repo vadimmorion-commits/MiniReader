@@ -9,16 +9,16 @@ use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontResourceExW, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, ReleaseDC,
-    AlphaBlend, BLENDFUNCTION, GetClipBox, GetCharWidth32W, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC,
+    AlphaBlend, BLENDFUNCTION, GetClipBox, GetCharWidth32W, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LPtoDP, InvalidateRect, LineTo, MoveToEx, RestoreDC,
     SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetMapMode, SetStretchBltMode, SetTextCharacterExtra, SetTextColor,
-    SetViewportExtEx, SetViewportOrgEx, StretchBlt, SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    SetViewportExtEx, SetViewportOrgEx, SetTextAlign, TA_BASELINE, TA_LEFT, StretchBlt, SetWindowExtEx, TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, HDC, HFONT, MM_ANISOTROPIC, MM_TEXT,
     MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TEXTMETRICW, TRANSPARENT,
@@ -346,6 +346,29 @@ fn get_font(key: FontKey) -> HFONT {
     })
 }
 
+/// Масштаб экрана (dpi/96): текст меряется и рисуется шрифтом в физических пикселях,
+/// иначе GDI в MM_ANISOTROPIC округляет продвижения глифов до логических пикселей
+/// и буквы слипаются / между словами появляются лишние пробелы.
+static MEASURE_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub fn set_measure_scale(s: f32) {
+    let bits = s.max(0.5).to_bits();
+    if MEASURE_SCALE.swap(bits, Ordering::Relaxed) != bits {
+        WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+        CHAR_CACHE.with(|c| c.borrow_mut().clear());
+        METRICS_CACHE.with(|c| c.borrow_mut().clear());
+    }
+}
+
+fn measure_scale() -> f32 {
+    f32::from_bits(MEASURE_SCALE.load(Ordering::Relaxed))
+}
+
+/// Тот же шрифт, но с высотой в физических пикселях.
+fn dev_key(key: FontKey, scale: f32) -> FontKey {
+    FontKey { px: ((key.px as f32 * scale).round() as i32).max(4), ..key }
+}
+
 fn measure_dc() -> HDC {
     MEASURE_DC.with(|dc| {
         let mut d = dc.borrow_mut();
@@ -373,6 +396,7 @@ pub fn set_measure_letter_spacing(px: i32) {
 
 /// Ширина одного символа (продвижение, как у TextOut) — GetCharWidth32W один раз на символ и шрифт.
 fn char_width(dc: HDC, key: FontKey, ch: u16) -> i32 {
+    let key = dev_key(key, measure_scale());
     let head = (key.family as u64) | ((key.px as u64 & 0xffff) << 8) | ((key.bold as u64) << 28) | ((key.italic as u64) << 29);
     let ck = head | ((ch as u64) << 32);
     if let Some(w) = CHAR_CACHE.with(|c| c.borrow().get(&ck).copied()) {
@@ -397,21 +421,16 @@ fn measure_uncached(key: FontKey, text: &str, extra: i32) -> i32 {
     let has_pairs = w.iter().any(|u| (0xD800..0xE000).contains(u));
     if !has_pairs {
         let sum: i32 = w.iter().map(|&u| char_width(dc, key, u)).sum();
-        return sum + extra * w.len() as i32;
+        let logical = (sum as f32 / measure_scale()).round() as i32;
+        return logical + extra * w.len() as i32;
     }
     unsafe {
-        let font = get_font(key);
+        let font = get_font(dev_key(key, measure_scale()));
         let old = SelectObject(dc, font as _);
-        if extra != 0 {
-            SetTextCharacterExtra(dc, extra);
-        }
         let mut size = SIZE { cx: 0, cy: 0 };
         GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut size);
-        if extra != 0 {
-            SetTextCharacterExtra(dc, 0);
-        }
         SelectObject(dc, old);
-        size.cx
+        (size.cx as f32 / measure_scale()).round() as i32 + extra * w.len() as i32
     }
 }
 
@@ -450,13 +469,14 @@ pub fn font_metrics(key: FontKey) -> (i32, i32) {
             return m;
         }
         let dc = measure_dc();
+        let sc = measure_scale();
         let m = unsafe {
-            let font = get_font(key);
+            let font = get_font(dev_key(key, sc));
             let old = SelectObject(dc, font as _);
             let mut tm: TEXTMETRICW = std::mem::zeroed();
             GetTextMetricsW(dc, &mut tm);
             SelectObject(dc, old);
-            (tm.tmAscent, tm.tmDescent)
+            ((tm.tmAscent as f32 / sc).round() as i32, (tm.tmDescent as f32 / sc).round() as i32)
         };
         cache.insert(key, m);
         m
@@ -735,15 +755,21 @@ impl Painter {
             return 0;
         }
         let wtext = wide_no_nul(text);
-        let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
         unsafe {
-            let font = get_font(key);
-            let old = SelectObject(self.hdc, font as _);
+            // Прямоугольник — в физические пиксели, текст — шрифтом физического размера в MM_TEXT.
+            let mut pts = [POINT { x, y }, POINT { x: x + w, y: y + h }];
+            LPtoDP(self.hdc, pts.as_mut_ptr(), 2);
+            let mut rc = RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y };
+            let saved = SaveDC(self.hdc);
+            SetMapMode(self.hdc, MM_TEXT);
+            SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+            let font = get_font(dev_key(key, self.scale));
+            SelectObject(self.hdc, font as _);
             SetBkMode(self.hdc, TRANSPARENT as i32);
             SetTextColor(self.hdc, rgb(color));
             let res = DrawTextW(self.hdc, wtext.as_ptr(), wtext.len() as i32, &mut rc, flags | DT_NOPREFIX);
-            SelectObject(self.hdc, old);
-            res
+            RestoreDC(self.hdc, saved);
+            (res as f32 / self.scale).round() as i32
         }
     }
 
@@ -764,21 +790,24 @@ impl Painter {
         if text.is_empty() {
             return;
         }
-        let ascent = font_metrics(key).0;
         let wtext = wide_no_nul(text);
         unsafe {
-            let font = get_font(key);
-            let old = SelectObject(self.hdc, font as _);
+            let mut pt = [POINT { x, y: baseline }];
+            LPtoDP(self.hdc, pt.as_mut_ptr(), 1);
+            let saved = SaveDC(self.hdc);
+            SetMapMode(self.hdc, MM_TEXT);
+            SetViewportOrgEx(self.hdc, 0, 0, ptr::null_mut());
+            let dk = dev_key(key, self.scale);
+            let font = get_font(dk);
+            SelectObject(self.hdc, font as _);
             SetBkMode(self.hdc, TRANSPARENT as i32);
             SetTextColor(self.hdc, rgb(color));
+            SetTextAlign(self.hdc, TA_BASELINE | TA_LEFT);
             if extra_px != 0 {
-                SetTextCharacterExtra(self.hdc, extra_px);
+                SetTextCharacterExtra(self.hdc, (extra_px as f32 * self.scale).round() as i32);
             }
-            TextOutW(self.hdc, x, baseline - ascent, wtext.as_ptr(), wtext.len() as i32);
-            if extra_px != 0 {
-                SetTextCharacterExtra(self.hdc, 0);
-            }
-            SelectObject(self.hdc, old);
+            TextOutW(self.hdc, pt[0].x, pt[0].y, wtext.as_ptr(), wtext.len() as i32);
+            RestoreDC(self.hdc, saved);
         }
     }
 

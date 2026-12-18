@@ -32,6 +32,15 @@ struct Palette {
     danger: u32,
 }
 
+/// Подпись масштаба PDF/DjVu: 100% — страница по ширине области чтения.
+fn pdf_zoom_label(s: &crate::settings::Settings) -> String {
+    if s.pdf_fit_page {
+        "Целиком".to_string()
+    } else {
+        format!("{}%", (s.pdf_zoom * 100.0).round() as i32)
+    }
+}
+
 fn palette(theme: &str, shade: u8) -> Palette {
     match theme {
         "sepia" => match shade {
@@ -1708,11 +1717,13 @@ impl App {
         // Верхняя панель: либо единая компактная иконочная (single_bar), либо стандартная адаптивная.
         if show_panels && single_bar {
             let tbh = tok.top_h;
-            p.fill_rect(0, 0, w, tbh, pal.surface);
-            p.fill_rect(0, tbh - 1, w, 1, pal.border);
+            let at_bottom = self.bar_at_bottom();
+            let y0 = if at_bottom { h - tbh } else { 0 };
+            p.fill_rect(0, y0, w, tbh, pal.surface);
+            p.fill_rect(0, if at_bottom { y0 } else { y0 + tbh - 1 }, w, 1, pal.border);
 
             let btn_h = if tok.mouse { 32 } else { 48 };
-            let by = ((tbh - 3) - btn_h).max(2) / 2;
+            let by = y0 + if at_bottom { 3 } else { 0 } + ((tbh - 3) - btn_h).max(2) / 2;
             let gap = 5;
 
             let left_icons: [(Icon, Option<Panel>, Action); 5] = [
@@ -1780,7 +1791,7 @@ impl App {
             }
 
             // Встроенная полоса прогресса / перемотки по нижней кромке единой панели (3px)
-            let bar_y = tbh - 3;
+            let bar_y = if at_bottom { y0 } else { tbh - 3 };
             p.fill_rect(0, bar_y, w, 3, pal.surface2);
             let fill_w = ((w as f64 * info.percent as f64 / 100.0).round() as i32).max(4).min(w);
             p.fill_rect(0, bar_y, fill_w, 3, pal.accent);
@@ -1889,7 +1900,7 @@ impl App {
             let sbh = if tok.mouse { 40 } else { 48 };
             let sbw = (w - 24).min(560);
             let sbx = (w - sbw) / 2;
-            let sby = if show_panels { tok.top_h + 6 } else { 8 };
+            let sby = if show_panels && !self.bar_at_bottom() { tok.top_h + 6 } else { 8 };
             p.round_rect(sbx, sby, sbw, sbh, tok.radius_btn + 2, pal.surface);
             p.border_round_rect(sbx, sby, sbw, sbh, tok.radius_btn + 2, pal.accent, 1);
             draw_icon(p, Icon::Search, sbx + 10, sby + (sbh - 16) / 2, 16, pal.muted);
@@ -2012,7 +2023,26 @@ impl App {
                 self.hit(nx, by, bw, bh, tok.radius_btn, Action::NextPage);
             }
 
-            let mid_x = 12 + bw + 14;
+            let mut mid_x = 12 + bw + 14;
+            // PDF/DjVu: быстрые кнопки масштаба и «1/2 листа» (в компактных раскладках они только в настройках).
+            if self.reader.as_ref().map_or(false, |r| r.fixed.is_some()) && w >= 900 {
+                let s = &self.store.settings;
+                let (ch_, cy_) = (30, by0 + 8);
+                let zl = pdf_zoom_label(s);
+                let (spread, nz) = (s.pdf_spread, 3);
+                let mut cx = mid_x;
+                for (lbl, wd, sel, act) in [
+                    ("−", 32, false, Action::PdfZoomOut),
+                    (zl.as_str(), 74, false, Action::TogglePdfFitPage),
+                    ("+", 32, false, Action::PdfZoomIn),
+                    ("1", 32, !spread, Action::TogglePdfSpread),
+                    ("2", 32, spread, Action::TogglePdfSpread),
+                ] {
+                    self.chip(p, pal, tok, cx, cy_, wd, ch_, lbl, sel, true, true, act);
+                    cx += wd + if nz > 0 { 6 } else { 0 };
+                }
+                mid_x = cx + 8;
+            }
             let mid_w = (nx - mid_x - 14).max(60);
             let full_status = if mid_w >= 500 {
                 format!("{}   ·   Ctrl+F поиск · F11 экран · ←/→ листать", status)
@@ -2091,10 +2121,11 @@ impl App {
         }
         let t = (self.sheet_t0.elapsed().as_secs_f32() / 0.22).min(1.0);
         let slide = ((1.0 - t).powi(3) * 36.0).round() as i32;
-        p.scrim(0, tok.top_h, w, h - tok.top_h, pal.overlay, (90.0 * (1.0 - (1.0 - t).powi(3))) as u8);
-        let sy = tok.top_h + 8 + slide;
+        p.scrim(0, if self.bar_at_bottom() { 0 } else { tok.top_h }, w, h - if self.bar_at_bottom() { 0 } else { tok.top_h }, pal.overlay, (90.0 * (1.0 - (1.0 - t).powi(3))) as u8);
+        let sheet_top = if self.bar_at_bottom() { 0 } else { tok.top_h };
+        let sy = sheet_top + 8 + slide;
         let sw = max_sw;
-        let sh = h - tok.top_h - tok.bottom_h - 16;
+        let sh = h - sheet_top - tok.bottom_h - 16;
         if sh < 90 {
             return;
         }
@@ -2353,7 +2384,7 @@ impl App {
             all_fonts.push((format!("custom:{}", cf), cf.clone()));
         }
 
-        let rows: [(&str, u8); 28] = [
+        let rows: [(&str, u8); 30] = [
             ("Шрифт", 0),
             ("Размер шрифта", 1),
             ("Межстрочный интервал", 2),
@@ -2373,8 +2404,10 @@ impl App {
             ("Правая зона «Вперёд»", 20),
             ("Прокрутка пальцем (1:1)", 21),
             ("PDF/DjVu: масштаб страниц", 26),
+            ("PDF/DjVu: листов на экране", 29),
             ("PDF/DjVu: цвет и поля", 27),
             ("Компоновка панелей", 25),
+            ("Положение панели", 28),
             ("Кнопки Назад/Вперёд внизу", 22),
             ("Подтверждать выход по ×", 23),
             ("Панели при открытии", 12),
@@ -2400,7 +2433,7 @@ impl App {
                 if stacked {
                     26 + ctrl_h * 2 + 6 + 14
                 } else {
-                    ctrl_h * 2 + 6
+                    ctrl_h * 2 + 6 + 16
                 }
             } else if stacked {
                 26 + ctrl_h + 14
@@ -2448,7 +2481,7 @@ impl App {
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
                     );
                     p.fill_rect(rx + 8, ry + rh - 1, rw - 16, 1, pal.border);
-                    let cy = if stacked { ry + 28 } else { ry + (rh - ctrl_h) / 2 };
+                    let cy = if stacked { ry + 28 } else if kind == 27 { ry + 8 } else { ry + (rh - ctrl_h) / 2 };
 
                     match kind {
                         0 => {
@@ -2568,13 +2601,7 @@ impl App {
                             let cwid = (cw - 2 * 6) / 3;
                             self.chip(p, pal, tok, x1, cy, cwid, ctrl_h, "−", false, true, visible, Action::PdfZoomOut);
                             let zx = x1 + cwid + 6;
-                            let zlbl = if s.pdf_fit_page {
-                                "Целиком".to_string()
-                            } else if (s.pdf_zoom - 1.0).abs() < 1e-6 {
-                                "По ширине".to_string()
-                            } else {
-                                format!("×{:.2}", s.pdf_zoom)
-                            };
+                            let zlbl = pdf_zoom_label(&s);
                             // Средняя кнопка переключает «По ширине» ⇄ «Страница целиком».
                             self.chip(p, pal, tok, zx, cy, cwid, ctrl_h, &zlbl, true, true, visible, Action::TogglePdfFitPage);
                             let zx2 = x1 + 2 * (cwid + 6);
@@ -2637,6 +2664,17 @@ impl App {
                         25 => {
                             let lbl = if s.single_bar { "Одна (иконки)" } else { "Две панели" };
                             self.chip(p, pal, tok, x1, cy, 150.min(cw), ctrl_h, lbl, s.single_bar, true, visible, Action::ToggleSingleBar);
+                        }
+                        29 => {
+                            let cwid = (cw.min(300) - 6) / 2;
+                            self.chip(p, pal, tok, x1, cy, cwid, ctrl_h, "1 лист", !s.pdf_spread, true, visible, Action::TogglePdfSpread);
+                            self.chip(p, pal, tok, x1 + cwid + 6, cy, cwid, ctrl_h, "2 листа", s.pdf_spread, true, visible, Action::TogglePdfSpread);
+                        }
+                        28 => {
+                            let on = s.single_bar;
+                            let cwid = (cw.min(300) - 6) / 2;
+                            self.chip(p, pal, tok, x1, cy, cwid, ctrl_h, "Сверху", on && !s.single_bar_bottom, on, visible, Action::ToggleBarBottom);
+                            self.chip(p, pal, tok, x1 + cwid + 6, cy, cwid, ctrl_h, "Снизу", on && s.single_bar_bottom, on, visible, Action::ToggleBarBottom);
                         }
                         22 => {
                             let lbl = if s.show_nav_buttons { "Показывать" } else { "Скрыты" };
